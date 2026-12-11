@@ -1,0 +1,11 @@
+pillars:
+  - name: technical_staffing
+    focus: "Senior software engineering, cloud, DevOps, and data roles"
+    tone: "concise, peer-level, evidence-driven"
+  - name: contract_delivery
+    focus: "Rapid contractor onboarding and vendor bench mobilization"
+    tone: "practical, transparent, timeline-oriented"
+  - name: domain_expertise
+    focus: "Matching niche regulated or vertical industry experience"
+    tone: "consultative, grounded in real prior placements"
+

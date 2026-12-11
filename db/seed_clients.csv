@@ -1,0 +1,6 @@
+industry,role_placed,client_name,key_skills,anonymised
+FinTech,Senior Python Backend Engineer,Sample FinTech Client,Python|FastAPI|PostgreSQL|AWS,true
+SaaS,Full Stack TypeScript Engineer,Sample SaaS Client,TypeScript|React|Node.js|Postgres,true
+Cloud & Infrastructure,Senior DevOps / SRE Engineer,Sample Cloud Client,Kubernetes|Terraform|AWS|CI/CD,true
+Data & AI,Staff Data Engineer,Sample Data Client,Python|Spark|Snowflake|Airflow,true
+Healthcare Tech,QA Automation Lead,Sample HealthTech Client,Playwright|Python|API Testing|CI/CD,true

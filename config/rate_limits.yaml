@@ -1,0 +1,68 @@
+daily_caps:
+  comment: 10
+  connect: 10
+  dm: 10
+
+# 14-day graduated warm-up schedule (day -> per-action daily max)
+warmup_schedule:
+  1:
+    comment: 1
+    connect: 1
+    dm: 0
+  2:
+    comment: 2
+    connect: 1
+    dm: 0
+  3:
+    comment: 2
+    connect: 2
+    dm: 1
+  4:
+    comment: 3
+    connect: 2
+    dm: 1
+  5:
+    comment: 3
+    connect: 3
+    dm: 2
+  6:
+    comment: 4
+    connect: 3
+    dm: 2
+  7:
+    comment: 5
+    connect: 4
+    dm: 3
+  8:
+    comment: 5
+    connect: 5
+    dm: 3
+  9:
+    comment: 6
+    connect: 5
+    dm: 4
+  10:
+    comment: 7
+    connect: 6
+    dm: 5
+  11:
+    comment: 8
+    connect: 7
+    dm: 6
+  12:
+    comment: 8
+    connect: 8
+    dm: 7
+  13:
+    comment: 9
+    connect: 9
+    dm: 8
+  14:
+    comment: 10
+    connect: 10
+    dm: 10
+
+delays:
+  between_actions_min_seconds: 60
+  between_actions_max_seconds: 180
+

@@ -1,0 +1,103 @@
+services:
+  postgres:
+    image: postgres:15
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-bd_agent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bd_agent}
+      POSTGRES_DB: ${POSTGRES_DB:-bd_agent}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bd_agent} -d ${POSTGRES_DB:-bd_agent}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    image: bd-agent:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://bd_agent:bd_agent@postgres:5432/bd_agent}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      STEALTH_HEADLESS: ${STEALTH_HEADLESS:-true}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - sessions_data:/app/.sessions
+
+  celery_worker:
+    image: bd-agent:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: celery -A app.celery_app:celery_app worker --loglevel=info
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://bd_agent:bd_agent@postgres:5432/bd_agent}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      STEALTH_HEADLESS: ${STEALTH_HEADLESS:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - sessions_data:/app/.sessions
+
+  celery_beat:
+    profiles:
+      - automation
+    image: bd-agent:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: celery -A app.celery_app:celery_app beat --loglevel=info
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://bd_agent:bd_agent@postgres:5432/bd_agent}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      STEALTH_HEADLESS: ${STEALTH_HEADLESS:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - sessions_data:/app/.sessions
+
+volumes:
+  postgres_data:
+  redis_data:
+  sessions_data:
+

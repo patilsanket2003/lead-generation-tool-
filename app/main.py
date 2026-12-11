@@ -1,0 +1,2120 @@
+"""FastAPI entrypoint for the BD Agent dashboard UI, management APIs, health checks, and webhooks."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import json
+import os
+from pathlib import Path
+from typing import Any, Optional
+
+import redis.asyncio as aioredis
+import yaml
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse, Response
+from sqlalchemy import text
+
+from app.models import (
+    get_async_engine,
+    get_async_session,
+    is_feature_enabled,
+    set_feature_flag,
+    write_audit_log_async,
+)
+from app.models.schemas import (
+    ApifyWebhookPayload,
+    ClientPlacementCreate,
+    GatesUpdateRequest,
+    HealthResponse,
+    LeadFinderRequest,
+    LinkedInConnectRequest,
+    LinkedInPasswordLoginRequest,
+    LinkedInVerifyCodeRequest,
+    OutreachExecuteRequest,
+    SearchesUpdateRequest,
+    TelegramUpdatePayload,
+    TriggerResponse,
+)
+from app.services.data_export import (
+    CONTACTS_COLUMNS,
+    CONTACTS_PDF_COLUMNS,
+    LEADS_COLUMNS,
+    LEADS_PDF_COLUMNS,
+    export_csv_bytes,
+    export_csv_zip_bytes,
+    export_json_bytes,
+    export_pdf_bytes,
+    export_xlsx_bytes,
+    fetch_contacts_dataset,
+    fetch_leads_dataset,
+)
+from app.services.stealth_browser import BlockDetected, SESSIONS_COOKIE_DIR, StealthBrowser
+from app.services.telegram_client import send_text_alert
+from app.tasks.actor import execute_outreach
+from app.tasks.analyser import analyse_post
+from app.tasks.enrichment import enrich_prospect, find_b2b_leads
+from app.tasks.watcher import SEARCHES_PATH, load_search_queries, watch_for_posts
+
+load_dotenv()
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ENV_PATH = PROJECT_ROOT / ".env"
+CSV_PATH = PROJECT_ROOT / "db" / "seed_clients.csv"
+RATE_LIMITS_PATH = PROJECT_ROOT / "config" / "rate_limits.yaml"
+
+app = FastAPI(
+    title="BD Agent API",
+    version="0.2.0",
+    description="LinkedIn staffing BD orchestration API and live Command Center UI.",
+)
+
+_pending_login: dict[str, Any] = {"browser": None, "identity": None}
+
+
+def _upsert_env_key(key: str, value: str) -> None:
+    """Safely update or append KEY=VALUE in .env if present."""
+    if not ENV_PATH.exists():
+        return
+    lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
+    updated = False
+    new_lines: list[str] = []
+    for line in lines:
+        if line.startswith(f"{key}="):
+            new_lines.append(f"{key}={value}")
+            updated = True
+        else:
+            new_lines.append(line)
+    if not updated:
+        new_lines.append(f"{key}={value}")
+    ENV_PATH.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+
+def _normalize_cookies(raw_cookies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize Cookie-Editor / browser-exported cookies into Playwright add_cookies format."""
+    same_site_map = {
+        "strict": "Strict",
+        "lax": "Lax",
+        "none": "None",
+        "no_restriction": "None",
+        "unspecified": "Lax",
+    }
+    normalized: list[dict[str, Any]] = []
+    for item in raw_cookies:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        value = str(item.get("value") or "")
+        domain = str(item.get("domain") or ".linkedin.com").strip()
+        if not name or not value:
+            continue
+        cookie: dict[str, Any] = {
+            "name": name,
+            "value": value,
+            "domain": domain,
+            "path": str(item.get("path") or "/"),
+            "httpOnly": bool(item.get("httpOnly", False)),
+            "secure": bool(item.get("secure", True)),
+        }
+        raw_ss = str(item.get("sameSite") or "Lax").strip().lower()
+        cookie["sameSite"] = same_site_map.get(raw_ss, "Lax")
+        exp = item.get("expires") or item.get("expirationDate")
+        if isinstance(exp, (int, float)) and exp > 0:
+            cookie["expires"] = int(exp)
+        normalized.append(cookie)
+    return normalized
+
+
+def _resolve_post_url(source_post_id: str) -> str:
+    sid = (source_post_id or "").strip()
+    if sid.startswith("http://") or sid.startswith("https://"):
+        return sid
+    if sid.startswith("urn:li:"):
+        return f"https://www.linkedin.com/feed/update/{sid}/"
+    return sid
+
+
+def _sync_clients_csv(rows: list[dict[str, Any]]) -> None:
+    """Keep db/seed_clients.csv aligned with clients_experience rows."""
+    CSV_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with CSV_PATH.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["industry", "role_placed", "client_name", "key_skills", "anonymised"])
+        for row in rows:
+            skills = "|".join(row.get("key_skills") or [])
+            writer.writerow(
+                [
+                    row.get("industry", ""),
+                    row.get("role_placed", ""),
+                    row.get("client_name", ""),
+                    skills,
+                    "true" if row.get("anonymised") else "false",
+                ]
+            )
+
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard() -> HTMLResponse:
+    """Serve the self-contained BD Agent Command Center UI."""
+    return HTMLResponse(content=DASHBOARD_HTML)
+
+
+@app.get("/health", response_model=HealthResponse)
+async def health() -> HealthResponse:
+    """Verify PostgreSQL and Redis connectivity."""
+    db_status = "disconnected"
+    redis_status = "disconnected"
+
+    try:
+        engine = get_async_engine()
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        db_status = "connected"
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"Healthcheck DB error: {exc}")
+
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if redis_url:
+        client = aioredis.from_url(redis_url, socket_connect_timeout=3)
+        try:
+            if await client.ping():
+                redis_status = "connected"
+        except Exception as exc:
+            await write_audit_log_async("ERROR", "api", f"Healthcheck Redis error: {exc}")
+        finally:
+            await client.aclose()
+
+    if db_status != "connected" or redis_status != "connected":
+        raise HTTPException(
+            status_code=503,
+            detail={"status": "degraded", "database": db_status, "redis": redis_status},
+        )
+
+    return HealthResponse(status="ok", database=db_status, redis=redis_status)
+
+
+@app.get("/api/state")
+async def get_state() -> dict[str, Any]:
+    """Return live system status, configuration state, and database rows for the UI."""
+    db_connected = False
+    redis_connected = False
+
+    try:
+        engine = get_async_engine()
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        db_connected = True
+    except Exception:
+        pass
+
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if redis_url:
+        client = aioredis.from_url(redis_url, socket_connect_timeout=2)
+        try:
+            redis_connected = bool(await client.ping())
+        except Exception:
+            redis_connected = False
+        finally:
+            await client.aclose()
+
+    identity_name = os.getenv("STEALTH_IDENTITY_NAME", "bd-bot-1").strip() or "bd-bot-1"
+    cookie_file = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
+    cookie_count = 0
+    has_li_at = False
+    if cookie_file.exists():
+        try:
+            loaded = json.loads(cookie_file.read_text(encoding="utf-8"))
+            items = loaded.get("cookies", []) if isinstance(loaded, dict) else loaded
+            if isinstance(items, list):
+                cookie_count = len(items)
+                has_li_at = any(isinstance(c, dict) and c.get("name") == "li_at" and c.get("value") for c in items)
+        except Exception:
+            pass
+
+    queries: list[str] = []
+    try:
+        queries = load_search_queries()
+    except Exception:
+        queries = []
+
+    daily_caps = {"comment": 10, "connect": 10, "dm": 10}
+    if RATE_LIMITS_PATH.exists():
+        rl_data = yaml.safe_load(RATE_LIMITS_PATH.read_text(encoding="utf-8")) or {}
+        daily_caps = rl_data.get("daily_caps", daily_caps)
+
+    counts: dict[str, int] = {}
+    clients: list[dict[str, Any]] = []
+    leads: list[dict[str, Any]] = []
+    prospects: list[dict[str, Any]] = []
+    actions: list[dict[str, Any]] = []
+    replies: list[dict[str, Any]] = []
+    account_health: list[dict[str, Any]] = []
+    audit_log: list[dict[str, Any]] = []
+
+    if db_connected:
+        async with get_async_session() as session:
+            for tbl in (
+                "clients_experience",
+                "posts",
+                "analyses",
+                "prospects",
+                "actions",
+                "replies",
+                "account_health",
+                "audit_log",
+            ):
+                res = await session.execute(text(f"SELECT COUNT(*) FROM {tbl}"))
+                counts[tbl] = int(res.scalar_one())
+
+            clients_res = await session.execute(
+                text(
+                    "SELECT id, industry, role_placed, client_name, key_skills, anonymised, created_at "
+                    "FROM clients_experience ORDER BY id DESC"
+                )
+            )
+            clients = [
+                {
+                    **dict(r),
+                    "key_skills": list(r["key_skills"] or []),
+                    "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                }
+                for r in clients_res.mappings().all()
+            ]
+
+            leads_res = await session.execute(
+                text(
+                    "SELECT p.id, p.source_post_id, p.author_name, p.author_url, p.author_headline, "
+                    "p.company, p.post_text, p.detected_at, p.status, "
+                    "a.role, a.skills, a.industry, a.lead_score, a.llm_raw, "
+                    "c.client_name AS matched_client_name, c.anonymised AS matched_client_anonymised "
+                    "FROM posts p "
+                    "LEFT JOIN LATERAL ("
+                    "  SELECT * FROM analyses a2 WHERE a2.post_id = p.id ORDER BY a2.id DESC LIMIT 1"
+                    ") a ON TRUE "
+                    "LEFT JOIN clients_experience c ON c.id = a.matched_client_id "
+                    "ORDER BY p.id DESC LIMIT 50"
+                )
+            )
+            for r in leads_res.mappings().all():
+                llm_raw = r["llm_raw"] or {}
+                analysis_obj = llm_raw.get("analysis") or {}
+                match_obj = llm_raw.get("match") or {}
+                leads.append(
+                    {
+                        "id": r["id"],
+                        "source_post_id": r["source_post_id"],
+                        "post_url": _resolve_post_url(r["source_post_id"]),
+                        "author_name": r["author_name"],
+                        "author_url": r["author_url"],
+                        "author_headline": r["author_headline"],
+                        "company": r["company"],
+                        "post_text": r["post_text"],
+                        "detected_at": r["detected_at"].isoformat() if r["detected_at"] else None,
+                        "status": r["status"],
+                        "role": r["role"],
+                        "skills": list(r["skills"] or []),
+                        "industry": r["industry"],
+                        "lead_score": r["lead_score"],
+                        "reason": analysis_obj.get("reason"),
+                        "match_why": match_obj.get("why"),
+                        "match_confidence": match_obj.get("confidence"),
+                        "matched_client_name": (
+                            "a similar client"
+                            if r["matched_client_anonymised"]
+                            else r["matched_client_name"]
+                        ),
+                        "drafted_comment": llm_raw.get("drafted_comment"),
+                        "drafted_dm": llm_raw.get("drafted_dm"),
+                    }
+                )
+
+            structured_contacts = await fetch_contacts_dataset(session, limit=250)
+            structured_leads = await fetch_leads_dataset(session, limit=250)
+
+            prospects = [
+                {
+                    "id": c["id"],
+                    "record_type": c["record_type"],
+                    "linkedin_profile_url": c["linkedin_profile_url"],
+                    "company_linkedin": c["company_linkedin"],
+                    "name": c["name"],
+                    "headline": c["position"],
+                    "company": c["company"],
+                    "followers": c["followers"],
+                    "company_headcount": c["headcount"],
+                    "company_industry": c["industry"],
+                    "enrichment_source": c["source"],
+                    "email": c["email"],
+                    "email_status": c["email_status"],
+                    "phone": c["phone"],
+                    "location": c["location"],
+                    "company_website": c["company_website"],
+                    "updated_at": c["updated_at"],
+                }
+                for c in structured_contacts[:50]
+            ]
+
+            actions_res = await session.execute(
+                text(
+                    "SELECT a.id, a.post_id, a.action_type, a.status, a.error, a.created_at, p.author_name "
+                    "FROM actions a LEFT JOIN posts p ON p.id = a.post_id "
+                    "ORDER BY a.id DESC LIMIT 50"
+                )
+            )
+            actions = [
+                {
+                    **dict(r),
+                    "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                }
+                for r in actions_res.mappings().all()
+            ]
+
+            replies_res = await session.execute(
+                text(
+                    "SELECT r.id, r.post_id, r.reply_text, r.replied_at, r.notified, p.author_name "
+                    "FROM replies r LEFT JOIN posts p ON p.id = r.post_id "
+                    "ORDER BY r.id DESC LIMIT 50"
+                )
+            )
+            replies = [
+                {
+                    **dict(r),
+                    "replied_at": r["replied_at"].isoformat() if r["replied_at"] else None,
+                }
+                for r in replies_res.mappings().all()
+            ]
+
+            health_res = await session.execute(
+                text(
+                    "SELECT id, identity_name, date, comments_sent, connects_sent, dms_sent, restricted_at, warmup_day "
+                    "FROM account_health ORDER BY date DESC, id DESC LIMIT 14"
+                )
+            )
+            account_health = [
+                {
+                    **dict(r),
+                    "date": r["date"].isoformat() if r["date"] else None,
+                    "restricted_at": r["restricted_at"].isoformat() if r["restricted_at"] else None,
+                }
+                for r in health_res.mappings().all()
+            ]
+
+            audit_res = await session.execute(
+                text(
+                    "SELECT id, level, service, message, meta, created_at "
+                    "FROM audit_log ORDER BY id DESC LIMIT 50"
+                )
+            )
+            audit_log = [
+                {
+                    **dict(r),
+                    "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                }
+                for r in audit_res.mappings().all()
+            ]
+
+    return {
+        "health": {
+            "database": "connected" if db_connected else "disconnected",
+            "redis": "connected" if redis_connected else "disconnected",
+        },
+        "flags": {
+            "enable_linkedin_scraping": is_feature_enabled("ENABLE_LINKEDIN_SCRAPING", False),
+            "enable_linkedin_actions": is_feature_enabled("ENABLE_LINKEDIN_ACTIONS", False),
+            "enable_linkedin_connect": is_feature_enabled("ENABLE_LINKEDIN_CONNECT", False),
+            "identity_name": identity_name,
+            "proxy_configured": bool(os.getenv("PROXY_URL", "").strip()),
+            "apify_configured": bool(os.getenv("APIFY_TOKEN", "").strip()),
+            "apify_profile_actor": os.getenv("APIFY_PROFILE_ACTOR", "dev_fusion/Linkedin-Profile-Scraper"),
+            "llm_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
+            "llm_model": os.getenv("LLM_MODEL", "openrouter/free"),
+            "telegram_configured": bool(
+                os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+                and os.getenv("TELEGRAM_CHAT_ID", "").strip()
+            ),
+            "cookie_connected": cookie_count > 0 and has_li_at,
+            "cookie_count": cookie_count,
+            "has_li_at": has_li_at,
+        },
+        "counts": counts,
+        "searches": queries,
+        "rate_limits": daily_caps,
+        "clients": clients,
+        "leads": leads,
+        "prospects": prospects,
+        "structured_contacts": structured_contacts,
+        "structured_leads": structured_leads,
+        "data_columns": {
+            "contacts": [{"key": k, "label": lbl} for k, lbl in CONTACTS_COLUMNS],
+            "leads": [{"key": k, "label": lbl} for k, lbl in LEADS_COLUMNS],
+        },
+        "actions": actions,
+        "replies": replies,
+        "account_health": account_health,
+        "audit_log": audit_log,
+    }
+
+
+@app.post("/api/clients")
+async def add_client(payload: ClientPlacementCreate) -> dict[str, Any]:
+    """Insert a real past client placement into clients_experience and sync seed_clients.csv."""
+    skills = [s.strip() for s in payload.key_skills if s.strip()]
+    try:
+        async with get_async_session() as session:
+            row = await session.execute(
+                text(
+                    "INSERT INTO clients_experience "
+                    "(industry, role_placed, client_name, key_skills, anonymised) "
+                    "VALUES (:industry, :role_placed, :client_name, :key_skills, :anonymised) "
+                    "RETURNING id"
+                ),
+                {
+                    "industry": payload.industry.strip(),
+                    "role_placed": payload.role_placed.strip(),
+                    "client_name": payload.client_name.strip(),
+                    "key_skills": skills,
+                    "anonymised": payload.anonymised,
+                },
+            )
+            new_id = int(row.scalar_one())
+
+            all_rows_res = await session.execute(
+                text(
+                    "SELECT industry, role_placed, client_name, key_skills, anonymised "
+                    "FROM clients_experience ORDER BY id ASC"
+                )
+            )
+            _sync_clients_csv([dict(r) for r in all_rows_res.mappings().all()])
+
+        await write_audit_log_async(
+            "INFO",
+            "api",
+            f"Added client placement id={new_id} ({payload.role_placed})",
+            {"client_id": new_id},
+        )
+        return {"status": "ok", "id": new_id}
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"Failed to add client: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.delete("/api/clients/{client_id}")
+async def delete_client(client_id: int) -> dict[str, Any]:
+    """Delete a client placement row and sync seed_clients.csv."""
+    try:
+        async with get_async_session() as session:
+            await session.execute(
+                text("DELETE FROM clients_experience WHERE id = :id"),
+                {"id": client_id},
+            )
+            all_rows_res = await session.execute(
+                text(
+                    "SELECT industry, role_placed, client_name, key_skills, anonymised "
+                    "FROM clients_experience ORDER BY id ASC"
+                )
+            )
+            _sync_clients_csv([dict(r) for r in all_rows_res.mappings().all()])
+        return {"status": "deleted", "id": client_id}
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"Failed to delete client {client_id}: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/clients/import-csv")
+async def import_clients_from_csv() -> dict[str, Any]:
+    """Import rows from db/seed_clients.csv into clients_experience."""
+    if not CSV_PATH.exists():
+        await write_audit_log_async("ERROR", "api", "MISSING_FILE_seed_clients_csv")
+        raise HTTPException(status_code=404, detail="MISSING_FILE_seed_clients_csv")
+
+    imported = 0
+    try:
+        rows_to_insert: list[dict[str, Any]] = []
+        with CSV_PATH.open("r", encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            for row in reader:
+                industry = (row.get("industry") or "").strip()
+                role_placed = (row.get("role_placed") or "").strip()
+                client_name = (row.get("client_name") or "").strip()
+                if not (industry and role_placed and client_name):
+                    continue
+                raw_skills = (row.get("key_skills") or "").strip()
+                delim = "|" if "|" in raw_skills else ","
+                skills = [s.strip() for s in raw_skills.split(delim) if s.strip()] if raw_skills else []
+                anon = str(row.get("anonymised") or "").strip().lower() in {"1", "true", "yes", "y"}
+                rows_to_insert.append(
+                    {
+                        "industry": industry,
+                        "role_placed": role_placed,
+                        "client_name": client_name,
+                        "key_skills": skills,
+                        "anonymised": anon,
+                    }
+                )
+
+        if rows_to_insert:
+            async with get_async_session() as session:
+                for item in rows_to_insert:
+                    await session.execute(
+                        text(
+                            "INSERT INTO clients_experience "
+                            "(industry, role_placed, client_name, key_skills, anonymised) "
+                            "VALUES (:industry, :role_placed, :client_name, :key_skills, :anonymised)"
+                        ),
+                        item,
+                    )
+                    imported += 1
+
+        await write_audit_log_async("INFO", "api", f"CSV import completed ({imported} rows).")
+        return {"status": "ok", "imported": imported}
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"CSV import failed: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.put("/api/searches")
+async def update_searches(payload: SearchesUpdateRequest) -> dict[str, Any]:
+    """Update search queries in Redis and config/searches.yaml."""
+    cleaned = [q.strip() for q in payload.queries if q.strip()]
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="At least one search query is required.")
+    try:
+        redis_url = os.getenv("REDIS_URL", "").strip()
+        if redis_url:
+            client = aioredis.from_url(redis_url, socket_connect_timeout=2)
+            try:
+                await client.set("bd_agent:searches", json.dumps(cleaned))
+            finally:
+                await client.aclose()
+        SEARCHES_PATH.write_text(
+            yaml.safe_dump({"queries": cleaned}, sort_keys=False),
+            encoding="utf-8",
+        )
+        await write_audit_log_async("INFO", "api", f"Updated {len(cleaned)} search queries.")
+        return {"status": "ok", "queries": cleaned}
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"Failed to update searches.yaml: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/settings/gates")
+async def update_gates(payload: GatesUpdateRequest) -> dict[str, Any]:
+    """Toggle scraping, outreach, and connection request gates via Redis + .env."""
+    try:
+        if payload.enable_linkedin_scraping is not None:
+            set_feature_flag("ENABLE_LINKEDIN_SCRAPING", payload.enable_linkedin_scraping)
+            _upsert_env_key(
+                "ENABLE_LINKEDIN_SCRAPING",
+                "true" if payload.enable_linkedin_scraping else "false",
+            )
+        if payload.enable_linkedin_actions is not None:
+            set_feature_flag("ENABLE_LINKEDIN_ACTIONS", payload.enable_linkedin_actions)
+            _upsert_env_key(
+                "ENABLE_LINKEDIN_ACTIONS",
+                "true" if payload.enable_linkedin_actions else "false",
+            )
+        if payload.enable_linkedin_connect is not None:
+            set_feature_flag("ENABLE_LINKEDIN_CONNECT", payload.enable_linkedin_connect)
+            _upsert_env_key(
+                "ENABLE_LINKEDIN_CONNECT",
+                "true" if payload.enable_linkedin_connect else "false",
+            )
+
+        scraping = is_feature_enabled("ENABLE_LINKEDIN_SCRAPING", False)
+        actions = is_feature_enabled("ENABLE_LINKEDIN_ACTIONS", False)
+        connect = is_feature_enabled("ENABLE_LINKEDIN_CONNECT", False)
+        await write_audit_log_async(
+            "INFO",
+            "api",
+            f"Updated feature gates: scraping={scraping}, actions={actions}, connect={connect}",
+        )
+        return {
+            "status": "ok",
+            "enable_linkedin_scraping": scraping,
+            "enable_linkedin_actions": actions,
+            "enable_linkedin_connect": connect,
+        }
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"Gate update failed: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/linkedin/connect")
+async def connect_linkedin_session(payload: LinkedInConnectRequest) -> dict[str, Any]:
+    """Save LinkedIn session cookies (.sessions/<identity>.cookies.json) from li_at or JSON export."""
+    identity_name = (
+        (payload.identity_name or os.getenv("STEALTH_IDENTITY_NAME", "bd-bot-1")).strip()
+        or "bd-bot-1"
+    )
+    if not all(c.isalnum() or c in {"-", "_"} for c in identity_name):
+        raise HTTPException(status_code=400, detail="Identity name may only contain letters, digits, '-' and '_'.")
+
+    cookies: list[dict[str, Any]] = []
+    if payload.cookies_json and payload.cookies_json.strip():
+        try:
+            parsed = json.loads(payload.cookies_json)
+            raw_list = parsed.get("cookies", []) if isinstance(parsed, dict) else parsed
+            if not isinstance(raw_list, list):
+                raise ValueError("Expected a JSON array of cookies or {'cookies': [...]}.")
+            cookies = _normalize_cookies(raw_list)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid cookies JSON: {exc}") from exc
+    elif payload.li_at and payload.li_at.strip():
+        li_at_val = payload.li_at.strip()
+        cookies = [
+            {
+                "name": "li_at",
+                "value": li_at_val,
+                "domain": ".linkedin.com",
+                "path": "/",
+                "httpOnly": True,
+                "secure": True,
+                "sameSite": "None",
+            }
+        ]
+    else:
+        raise HTTPException(status_code=400, detail="Provide either li_at or cookies_json.")
+
+    if not cookies:
+        raise HTTPException(status_code=400, detail="No valid cookies found in input.")
+
+    try:
+        SESSIONS_COOKIE_DIR.mkdir(parents=True, exist_ok=True)
+        cookie_path = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
+        cookie_path.write_text(json.dumps(cookies, indent=2), encoding="utf-8")
+
+        os.environ["STEALTH_IDENTITY_NAME"] = identity_name
+        _upsert_env_key("STEALTH_IDENTITY_NAME", identity_name)
+
+        await write_audit_log_async(
+            "INFO",
+            "api",
+            f"Saved {len(cookies)} LinkedIn cookie(s) for identity '{identity_name}'.",
+            {"identity_name": identity_name, "cookie_count": len(cookies)},
+        )
+        return {
+            "status": "saved",
+            "identity_name": identity_name,
+            "cookie_count": len(cookies),
+            "has_li_at": any(c.get("name") == "li_at" for c in cookies),
+        }
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"Failed saving LinkedIn cookies: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+async def _close_pending_login() -> None:
+    sb = _pending_login.get("browser")
+    _pending_login["browser"] = None
+    _pending_login["identity"] = None
+    if sb is not None:
+        try:
+            await sb.close_session()
+        except Exception:
+            pass
+
+
+async def _finalize_login_cookies(sb: StealthBrowser, identity_name: str) -> dict[str, Any]:
+    SESSIONS_COOKIE_DIR.mkdir(parents=True, exist_ok=True)
+    cookie_path = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
+    await sb.browser.save_cookies_to_file(str(cookie_path))
+    os.environ["STEALTH_IDENTITY_NAME"] = identity_name
+    _upsert_env_key("STEALTH_IDENTITY_NAME", identity_name)
+    await write_audit_log_async(
+        "INFO",
+        "linkedin_login",
+        f"Interactive API sign-in succeeded for '{identity_name}'.",
+    )
+    await _close_pending_login()
+    return {
+        "status": "connected",
+        "identity_name": identity_name,
+        "detail": "Signed into LinkedIn and saved your session!",
+    }
+
+
+@app.post("/api/linkedin/login")
+async def linkedin_password_login(payload: LinkedInPasswordLoginRequest) -> dict[str, Any]:
+    """Sign into LinkedIn via StealthBrowser using email/password (credentials never saved)."""
+    identity_name = (
+        (payload.identity_name or os.getenv("STEALTH_IDENTITY_NAME", "bd-bot-1")).strip()
+        or "bd-bot-1"
+    )
+    await _close_pending_login()
+
+    sb = StealthBrowser()
+    try:
+        await sb.launch_session(session_name=identity_name, load_saved_cookies=False)
+        page = sb.browser.page
+        await sb.browser.browser.clear_cookies()
+        await page.goto("https://www.linkedin.com/login", wait_until="domcontentloaded", timeout=30000)
+
+        # Already logged in via existing cookies
+        if "/feed" in (page.url or "").lower():
+            return await _finalize_login_cookies(sb, identity_name)
+
+        email_loc = page.locator("input#username, input[name='session_key'], input[type='email']").locator("visible=true").first
+        pass_loc = page.locator("input#password, input[name='session_password'], input[type='password']").locator("visible=true").first
+        submit_loc = page.get_by_role("button", name="Sign in", exact=True).locator("visible=true").first
+        if await submit_loc.count() == 0:
+            submit_loc = page.locator("button[type='submit']").locator("visible=true").first
+
+        await email_loc.wait_for(state="visible", timeout=15000)
+        await email_loc.click()
+        await email_loc.press_sequentially(payload.email.strip(), delay=20)
+        await pass_loc.click()
+        await pass_loc.press_sequentially(payload.password, delay=20)
+        await asyncio.sleep(0.3)
+        await submit_loc.click()
+
+        for _ in range(30):
+            await asyncio.sleep(0.5)
+            try:
+                cur = (page.url or "").lower()
+                cookies = await sb.browser.browser.cookies()
+                has_li_at = any(
+                    c.get("name") == "li_at" and bool(c.get("value"))
+                    for c in cookies
+                )
+                if "/feed" in cur or "/mynetwork" in cur or (
+                    has_li_at and "/login" not in cur and "/checkpoint" not in cur and "/challenge" not in cur
+                ):
+                    return await _finalize_login_cookies(sb, identity_name)
+
+                pin_loc = page.locator(
+                    "input[placeholder='------'], input[autocomplete='one-time-code'], "
+                    "input[name='pin'], input#input__email_verification_pin, input#input__phone_verification_pin"
+                ).locator("visible=true")
+                if await pin_loc.count() > 0:
+                    body_snippet = await page.evaluate(
+                        "() => (document.body?.innerText || '').split('\\n').slice(0, 4).join(' ').trim()"
+                    )
+                    _pending_login["browser"] = sb
+                    _pending_login["identity"] = identity_name
+                    return {
+                        "status": "needs_code",
+                        "identity_name": identity_name,
+                        "detail": body_snippet or "LinkedIn sent a 6-digit verification code to your email or phone. Enter it below.",
+                    }
+
+                err_el = await page.query_selector("#error-for-password, #error-for-username, [role='alert']")
+                if err_el is not None:
+                    err_txt = (await err_el.inner_text()).strip()
+                    if err_txt and "sign in" not in err_txt.lower():
+                        await sb.close_session()
+                        raise HTTPException(status_code=400, detail=err_txt)
+            except HTTPException:
+                raise
+            except Exception:
+                # Page is mid-navigation; wait for next poll cycle
+                continue
+
+        cur = (page.url or "").lower()
+        await sb.close_session()
+        if "checkpoint" in cur or "challenge" in cur:
+            return {
+                "status": "challenge",
+                "detail": "LinkedIn showed a security puzzle. Sign in on Chrome and use 'Use login cookie instead'.",
+            }
+        raise HTTPException(status_code=400, detail="Could not complete login. Check email/password or try cookie login.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        await sb.close_session()
+        await write_audit_log_async("ERROR", "linkedin_login", f"Password login failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"Login error: {exc}") from exc
+
+
+@app.post("/api/linkedin/login-code")
+async def linkedin_submit_code(payload: LinkedInVerifyCodeRequest) -> dict[str, Any]:
+    """Submit a LinkedIn 2FA / email verification code to complete sign-in."""
+    sb: Optional[StealthBrowser] = _pending_login.get("browser")
+    identity_name = str(_pending_login.get("identity") or "bd-bot-1")
+    if sb is None or sb.browser is None or sb.browser.page is None:
+        raise HTTPException(status_code=400, detail="No login waiting for a code. Click Sign In again.")
+
+    page = sb.browser.page
+    try:
+        remember_cb = page.locator("input[aria-label*='Remember' i]").locator("visible=true").first
+        if await remember_cb.count() > 0:
+            try:
+                if not await remember_cb.is_checked():
+                    await remember_cb.check()
+            except Exception:
+                pass
+
+        pin_loc = page.locator(
+            "input[placeholder='------'], input[autocomplete='one-time-code'], "
+            "input[name='pin'], input#input__email_verification_pin, input#input__phone_verification_pin, "
+            "input[type='text'], input[type='tel'], input[type='number']"
+        ).locator("visible=true").first
+        await pin_loc.wait_for(state="visible", timeout=10000)
+        await pin_loc.click()
+        await pin_loc.press_sequentially(payload.code.strip(), delay=40)
+        await asyncio.sleep(0.6)
+
+        submit_btn = await page.query_selector(
+            "button#email-pin-submit-button, button#two-step-submit-button, button[type='submit'], "
+            "button:text-is('Submit'), button:text-is('Verify'), button:text-is('Continue')"
+        )
+        if submit_btn is not None:
+            await submit_btn.click()
+        else:
+            try:
+                await pin_loc.press("Enter")
+            except Exception:
+                pass
+
+        for _ in range(30):
+            await asyncio.sleep(0.5)
+            try:
+                cur = (page.url or "").lower()
+                cookies = await sb.browser.browser.cookies()
+                has_li_at = any(
+                    c.get("name") == "li_at" and bool(c.get("value"))
+                    for c in cookies
+                )
+                if "/feed" in cur or "/mynetwork" in cur or (
+                    has_li_at and "/login" not in cur and "/checkpoint" not in cur and "/challenge" not in cur
+                ):
+                    return await _finalize_login_cookies(sb, identity_name)
+            except Exception:
+                continue
+
+        await _close_pending_login()
+        raise HTTPException(status_code=400, detail="Verification code did not sign in. Please try again.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        await _close_pending_login()
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/linkedin/verify")
+async def verify_linkedin_session() -> dict[str, Any]:
+    """Verify the saved LinkedIn session live by navigating to linkedin.com/feed/ in StealthBrowser."""
+    identity_name = os.getenv("STEALTH_IDENTITY_NAME", "bd-bot-1").strip() or "bd-bot-1"
+    cookie_path = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
+    if not cookie_path.exists():
+        return {
+            "connected": False,
+            "identity_name": identity_name,
+            "detail": "No saved session cookies found yet. Paste your li_at cookie or run interactive login.",
+        }
+
+    try:
+        async with StealthBrowser() as sb:
+            await sb.launch_session(session_name=identity_name)
+            await sb.navigate_to("https://www.linkedin.com/feed/")
+            landed_url = str(getattr(sb.browser.page, "url", "") or "")
+            title = str(await sb.browser.page.title())
+            authenticated = "/feed" in landed_url.lower() and "login" not in landed_url.lower()
+            await write_audit_log_async(
+                "INFO" if authenticated else "WARNING",
+                "linkedin_verify",
+                f"Session verify for '{identity_name}': authenticated={authenticated} url={landed_url}",
+            )
+            return {
+                "connected": authenticated,
+                "identity_name": identity_name,
+                "landed_url": landed_url,
+                "title": title,
+                "detail": (
+                    "Authenticated on LinkedIn feed."
+                    if authenticated
+                    else "Redirected away from feed (cookie expired or login required)."
+                ),
+            }
+    except BlockDetected as exc:
+        return {
+            "connected": False,
+            "identity_name": identity_name,
+            "detail": f"Block or security challenge detected: {exc}",
+        }
+    except Exception as exc:
+        await write_audit_log_async("WARNING", "linkedin_verify", f"Verify failed: {exc}")
+        return {
+            "connected": False,
+            "identity_name": identity_name,
+            "detail": "LinkedIn session expired or could not load feed. Click 'Connect / Switch Account' to sign in again.",
+        }
+
+
+@app.post("/api/linkedin/reset-breaker")
+async def reset_circuit_breaker() -> dict[str, Any]:
+    """Clear restricted_at on account_health after human verification."""
+    identity_name = os.getenv("STEALTH_IDENTITY_NAME", "bd-bot-1").strip() or "bd-bot-1"
+    try:
+        async with get_async_session() as session:
+            await session.execute(
+                text(
+                    "UPDATE account_health SET restricted_at = NULL "
+                    "WHERE identity_name = :identity_name AND restricted_at IS NOT NULL"
+                ),
+                {"identity_name": identity_name},
+            )
+        await write_audit_log_async(
+            "WARNING",
+            "api",
+            f"Circuit breaker manually reset for identity '{identity_name}'.",
+        )
+        return {"status": "ok", "identity_name": identity_name}
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"Breaker reset failed: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/test-telegram")
+async def test_telegram() -> dict[str, Any]:
+    """Send a test message to Telegram to confirm alerts are active."""
+    try:
+        res = await send_text_alert("BD Agent Command Center: Telegram test alert delivered.")
+        return {"status": "sent", "ok": bool(res.get("ok"))}
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"Telegram test failed: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/leads/find-b2b", response_model=TriggerResponse)
+async def trigger_b2b_lead_finder(payload: LeadFinderRequest) -> TriggerResponse:
+    """Enqueue pipelinelabs/lead-scraper-apollo-zoominfo-lusha-ppe contact search."""
+    try:
+        if not is_feature_enabled("ENABLE_LINKEDIN_SCRAPING", False):
+            set_feature_flag("ENABLE_LINKEDIN_SCRAPING", True)
+            _upsert_env_key("ENABLE_LINKEDIN_SCRAPING", "true")
+        res = find_b2b_leads.delay(
+            titles=payload.titles,
+            industries=payload.industries,
+            countries=payload.countries,
+            company_names=payload.company_names,
+            has_email=payload.has_email,
+            total_results=payload.total_results,
+        )
+        return TriggerResponse(status="enqueued", task_id=str(res.id))
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"B2B lead finder failed: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/posts/{post_id}/analyse", response_model=TriggerResponse)
+async def trigger_post_analyse(post_id: int) -> TriggerResponse:
+    """Enqueue analyse_post for a specific post."""
+    try:
+        res = analyse_post.delay(post_id)
+        return TriggerResponse(status="enqueued", task_id=str(res.id))
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"Manual analyse failed for {post_id}: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/posts/{post_id}/enrich", response_model=TriggerResponse)
+async def trigger_post_enrich(post_id: int) -> TriggerResponse:
+    """Enqueue enrich_prospect for a post's author_url."""
+    try:
+        async with get_async_session() as session:
+            row = (
+                await session.execute(
+                    text("SELECT author_url FROM posts WHERE id = :id"),
+                    {"id": post_id},
+                )
+            ).first()
+        if row is None or not row[0]:
+            raise HTTPException(status_code=404, detail="Post or author_url not found.")
+        res = enrich_prospect.delay(str(row[0]), post_id)
+        return TriggerResponse(status="enqueued", task_id=str(res.id))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"Manual enrich failed for {post_id}: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/posts/{post_id}/outreach", response_model=TriggerResponse)
+async def trigger_post_outreach(
+    post_id: int,
+    payload: Optional[OutreachExecuteRequest] = None,
+) -> TriggerResponse:
+    """Enqueue execute_outreach for a specific post (respects ENABLE_LINKEDIN_ACTIONS)."""
+    if not is_feature_enabled("ENABLE_LINKEDIN_ACTIONS", False):
+        raise HTTPException(
+            status_code=400,
+            detail="Sending is OFF (Safe Mode). Turn Sending ON first.",
+        )
+    identity_name = os.getenv("STEALTH_IDENTITY_NAME", "bd-bot-1").strip() or "bd-bot-1"
+    cookie_path = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
+    if not cookie_path.exists():
+        raise HTTPException(
+            status_code=400,
+            detail="LinkedIn is not connected. Open Setup -> Your LinkedIn Account -> Connect / Switch Account to sign in first.",
+        )
+    try:
+        comment_override = payload.comment_override if payload else None
+        dm_override = payload.dm_override if payload else None
+        res = execute_outreach.delay(post_id, comment_override=comment_override, dm_override=dm_override)
+        return TriggerResponse(status="enqueued", task_id=str(res.id))
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"Manual outreach failed for {post_id}: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/webhook/apify", response_model=TriggerResponse)
+async def webhook_apify(payload: ApifyWebhookPayload) -> TriggerResponse:
+    """Receive Apify run-completion webhooks and enqueue watch_for_posts on new results."""
+    try:
+        has_new_results = (payload.new_results or 0) > 0 or payload.eventType in {
+            "ACTOR.RUN.SUCCEEDED",
+            "ACTOR.RUN.TIMED_OUT",
+        }
+        if has_new_results:
+            async_result = watch_for_posts.delay()
+            return TriggerResponse(
+                status="enqueued",
+                task_id=str(async_result.id),
+                detail="watch_for_posts enqueued from Apify webhook",
+            )
+        return TriggerResponse(status="ignored", detail="No new results indicated")
+    except Exception as exc:
+        await write_audit_log_async(
+            "ERROR",
+            "api",
+            f"Apify webhook error: {exc}",
+            meta={"payload": payload.model_dump()},
+        )
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/webhook/telegram", response_model=TriggerResponse)
+async def webhook_telegram(payload: TelegramUpdatePayload) -> TriggerResponse:
+    """Receive Telegram bot webhook updates for future approval callbacks."""
+    try:
+        meta: dict[str, Any] = {"update_id": payload.update_id}
+        if payload.callback_query:
+            meta["callback_data"] = payload.callback_query.get("data")
+        if payload.message:
+            meta["text"] = payload.message.get("text")
+        await write_audit_log_async(
+            "INFO",
+            "telegram_webhook",
+            f"Received Telegram update_id={payload.update_id}",
+            meta=meta,
+        )
+        return TriggerResponse(status="received", detail=f"update_id={payload.update_id}")
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"Telegram webhook error: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/trigger/watcher", response_model=TriggerResponse)
+async def trigger_watcher() -> TriggerResponse:
+    """Manually enqueue watch_for_posts."""
+    try:
+        async_result = watch_for_posts.delay()
+        return TriggerResponse(status="enqueued", task_id=str(async_result.id))
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "api", f"Manual watcher trigger failed: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/export")
+async def export_structured_data(
+    dataset: str = Query("contacts", pattern="^(contacts|leads|all)$"),
+    format: str = Query("csv", pattern="^(csv|xlsx|pdf|json)$"),
+    q: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    record_type: Optional[str] = Query(None),
+) -> Response:
+    """Download real extracted Contacts and/or Leads & Posts data as CSV, Excel, PDF, or JSON."""
+    async with get_async_session() as session:
+        contacts_rows = (
+            await fetch_contacts_dataset(session, query=q, record_type=record_type, limit=2000)
+            if dataset in {"contacts", "all"}
+            else []
+        )
+        leads_rows = (
+            await fetch_leads_dataset(
+                session, query=q, status_filter=status, record_type=record_type, limit=2000
+            )
+            if dataset in {"leads", "all"}
+            else []
+        )
+
+    base_name = (
+        "linkedin_contacts"
+        if dataset == "contacts"
+        else ("linkedin_leads_posts" if dataset == "leads" else "linkedin_all_data")
+    )
+
+    if format == "csv":
+        if dataset == "contacts":
+            data = export_csv_bytes(CONTACTS_COLUMNS, contacts_rows)
+            return Response(
+                content=data,
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{base_name}.csv"'},
+            )
+        if dataset == "leads":
+            data = export_csv_bytes(LEADS_COLUMNS, leads_rows)
+            return Response(
+                content=data,
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{base_name}.csv"'},
+            )
+        data = export_csv_zip_bytes(
+            [
+                ("contacts_data.csv", CONTACTS_COLUMNS, contacts_rows),
+                ("leads_posts_data.csv", LEADS_COLUMNS, leads_rows),
+            ]
+        )
+        return Response(
+            content=data,
+            media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="linkedin_all_data_csv.zip"'},
+        )
+
+    if format == "xlsx":
+        sheets = []
+        if dataset in {"contacts", "all"}:
+            sheets.append(("Contacts Data", CONTACTS_COLUMNS, contacts_rows))
+        if dataset in {"leads", "all"}:
+            sheets.append(("Leads & Posts", LEADS_COLUMNS, leads_rows))
+        data = export_xlsx_bytes(sheets)
+        return Response(
+            content=data,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{base_name}.xlsx"'},
+        )
+
+    if format == "pdf":
+        sections = []
+        if dataset in {"contacts", "all"}:
+            sections.append(("Contacts Data", CONTACTS_PDF_COLUMNS, contacts_rows))
+        if dataset in {"leads", "all"}:
+            sections.append(("Leads & Posts Data", LEADS_PDF_COLUMNS, leads_rows))
+        data = export_pdf_bytes(sections)
+        return Response(
+            content=data,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{base_name}.pdf"'},
+        )
+
+    payload: Any = (
+        contacts_rows
+        if dataset == "contacts"
+        else (
+            leads_rows
+            if dataset == "leads"
+            else {"contacts": contacts_rows, "leads": leads_rows}
+        )
+    )
+    return Response(
+        content=export_json_bytes(payload),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{base_name}.json"'},
+    )
+
+
+DASHBOARD_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LinkedIn Lead Assistant</title>
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --card: #ffffff;
+      --soft: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --ok-bg: #dcfce7;
+      --ok-text: #166534;
+      --warn-bg: #fef3c7;
+      --warn-text: #92400e;
+      --err-bg: #fee2e2;
+      --err-text: #991b1b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .shell { max-width: 980px; margin: 0 auto; padding: 24px 18px 48px; transition: max-width 0.15s ease; }
+    .shell.wide { max-width: 1400px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 14px; margin-bottom: 22px;
+    }
+    .brand h1 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; }
+    .brand p { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
+    .nav { display: flex; gap: 6px; background: var(--soft); padding: 4px; border-radius: 10px; border: 1px solid var(--border); }
+    .nav button {
+      background: transparent; color: var(--muted); border: 0; padding: 7px 14px;
+      border-radius: 7px; font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    .nav button.active { background: var(--card); color: var(--text); box-shadow: 0 1px 2px rgba(15,23,42,0.08); }
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600;
+      padding: 5px 11px; border-radius: 999px;
+    }
+    .status-ok { background: var(--ok-bg); color: var(--ok-text); }
+    .status-warn { background: var(--warn-bg); color: var(--warn-text); }
+    .status-err { background: var(--err-bg); color: var(--err-text); }
+    .status-neutral { background: var(--soft); color: var(--muted); }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 18px 20px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(15,23,42,0.03);
+    }
+    .card h2 { margin: 0 0 4px; font-size: 16px; font-weight: 650; }
+    .hint { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
+    .toolbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 18px;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .btn {
+      background: var(--primary); color: #fff; border: 0; border-radius: 8px;
+      padding: 9px 15px; font-size: 13px; font-weight: 600; cursor: pointer;
+      text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    }
+    .btn:hover { background: var(--primary-hover); }
+    .btn.sec { background: var(--card); color: var(--text); border: 1px solid var(--border); }
+    .btn.sec:hover { background: var(--soft); }
+    .btn.sm { padding: 6px 11px; font-size: 12px; border-radius: 7px; }
+    .btn.warn { background: #d97706; }
+    .btn.warn:hover { background: #b45309; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .stat { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+    .stat-num { font-size: 26px; font-weight: 700; line-height: 1.2; }
+    .stat-lbl { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+    .chip {
+      background: var(--card); border: 1px solid var(--border); color: var(--muted);
+      padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .chip.active { background: var(--text); color: #fff; border-color: var(--text); }
+    .lead {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 16px 18px; margin-bottom: 12px;
+    }
+    .lead-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
+    .lead-name { font-weight: 650; font-size: 15px; }
+    .lead-role { font-size: 12px; color: var(--muted); }
+    .lead-body { font-size: 13.5px; color: #1e293b; white-space: pre-wrap; margin-bottom: 12px; }
+    .draft-box { background: var(--soft); border-radius: 9px; padding: 12px; margin-bottom: 12px; }
+    label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+    input, textarea {
+      width: 100%; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+      font-size: 13px; font-family: inherit; background: #fff; color: var(--text);
+    }
+    textarea { resize: vertical; min-height: 70px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-bottom: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { font-size: 12px; color: var(--muted); font-weight: 600; }
+    .hidden { display: none !important; }
+    .empty {
+      text-align: center; padding: 34px 16px; color: var(--muted);
+      background: var(--card); border: 1px dashed var(--border); border-radius: 12px;
+    }
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; max-width: 380px; z-index: 60;
+      background: var(--text); color: #fff; padding: 11px 15px; border-radius: 10px;
+      font-size: 13px; box-shadow: 0 10px 25px rgba(15,23,42,0.22);
+    }
+    .sheet-wrap {
+      overflow: auto; max-height: 68vh; border: 1px solid var(--border);
+      border-radius: 10px; background: #fff;
+    }
+    .sheet-table { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
+    .sheet-table th, .sheet-table td {
+      border-right: 1px solid var(--border); border-bottom: 1px solid var(--border);
+      padding: 8px 10px; text-align: left; vertical-align: top;
+      max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .sheet-table.wrap-cells td, .sheet-table td.wrap-list {
+      white-space: normal; word-break: break-word; min-width: 220px; max-width: 340px; line-height: 1.4;
+    }
+    .sheet-table thead th {
+      position: sticky; top: 0; z-index: 3; background: #f8fafc;
+      color: var(--text); font-weight: 650; border-bottom: 2px solid var(--border);
+    }
+    .sheet-table th.col-num, .sheet-table td.col-num {
+      position: sticky; left: 0; z-index: 2; background: #f8fafc; color: var(--muted);
+      width: 44px; min-width: 44px; text-align: center; font-variant-numeric: tabular-nums;
+    }
+    .sheet-table thead th.col-num { z-index: 4; }
+    .sheet-table tbody tr:hover td { background: #f1f5f9; }
+    .sheet-table tbody tr:hover td.col-num { background: #e2e8f0; }
+    .link { color: var(--primary); text-decoration: none; font-weight: 500; }
+    .link:hover { text-decoration: underline; }
+    select.sel {
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+      font-size: 13px; font-family: inherit; background: #fff; color: var(--text);
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <h1>LinkedIn Lead Assistant</h1>
+        <p>Find hiring posts, review AI-written replies, and approve before sending.</p>
+      </div>
+      <div class="row">
+        <span id="li-badge" class="status-pill status-neutral">Checking LinkedIn...</span>
+        <nav class="nav">
+          <button id="nav-leads" class="active" onclick="goTab('leads')">Leads</button>
+          <button id="nav-contacts" onclick="goTab('contacts')">Contacts</button>
+          <button id="nav-data" onclick="goTab('data')">Data Sheet</button>
+          <button id="nav-setup" onclick="goTab('setup')">Setup</button>
+          <button id="nav-activity" onclick="goTab('activity')">Activity</button>
+        </nav>
+      </div>
+    </header>
+
+    <!-- TAB 1: LEADS -->
+    <section id="tab-leads">
+      <div class="toolbar">
+        <div class="row">
+          <button class="btn" onclick="findNewLeads()">Find New Leads Now</button>
+          <button id="btn-safe-mode" class="btn sec" onclick="toggleSafeMode()">Sending: OFF (Safe Mode)</button>
+        </div>
+        <button class="btn sec sm" onclick="refreshState()">Refresh</button>
+      </div>
+
+      <div class="stats">
+        <div class="stat"><div id="st-ready" class="stat-num">0</div><div class="stat-lbl">Ready to Message</div></div>
+        <div class="stat"><div id="st-total" class="stat-num">0</div><div class="stat-lbl">Posts Checked</div></div>
+        <div class="stat"><div id="st-sent" class="stat-num">0</div><div class="stat-lbl">Replies Sent</div></div>
+      </div>
+
+      <div class="filters">
+        <button id="f-ready" class="chip active" onclick="setFilter('ready')">Ready to Message</button>
+        <button id="f-all" class="chip" onclick="setFilter('all')">All Checked Posts</button>
+        <button id="f-sent" class="chip" onclick="setFilter('sent')">Sent</button>
+      </div>
+
+      <div id="leads-list"></div>
+    </section>
+
+    <!-- TAB 2: CONTACTS (Apollo/ZoomInfo-style B2B Lead Finder) -->
+    <section id="tab-contacts" class="hidden">
+      <div class="card">
+        <h2>Find Decision Makers &amp; Emails</h2>
+        <p class="hint">Search hiring managers by role, industry, and country using PipelineLabs.</p>
+        <div class="grid-2">
+          <div><label>Job Titles (comma-separated)</label><input id="ct-titles" placeholder="e.g. VP Engineering, CTO, Head of Talent" /></div>
+          <div><label>Industries (comma-separated)</label><input id="ct-industries" placeholder="e.g. Computer Software, Financial Services, FinTech" /></div>
+          <div><label>Countries (comma-separated)</label><input id="ct-countries" placeholder="e.g. United States, India" /></div>
+          <div><label>Max Contacts (1&ndash;50)</label><input id="ct-limit" type="number" min="1" max="50" value="10" /></div>
+        </div>
+        <div class="row">
+          <button class="btn" onclick="findContacts()">Find Contacts Now</button>
+          <span class="hint" style="margin:0;">Estimated cost: ~$0.001 per contact returned.</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+          <h2 style="margin:0;">Saved Contacts (<span id="ct-count">0</span>)</h2>
+          <div class="row">
+            <button class="btn sec sm" onclick="downloadExport('csv', 'contacts')">CSV</button>
+            <button class="btn sec sm" onclick="downloadExport('xlsx', 'contacts')">Excel</button>
+            <button class="btn sec sm" onclick="downloadExport('pdf', 'contacts')">PDF</button>
+            <button class="btn sec sm" onclick="goTab('data')">Open Full Spreadsheet</button>
+            <button class="btn sec sm" onclick="refreshState()">Refresh</button>
+          </div>
+        </div>
+        <div id="contacts-list"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: DATA SHEET (Built-in Spreadsheet & Multi-Format Export) -->
+    <section id="tab-data" class="hidden">
+      <div class="card">
+        <div class="toolbar" style="margin-bottom: 12px;">
+          <div>
+            <h2>Structured Data Sheet</h2>
+            <p class="hint" style="margin-bottom:0;">Real extracted fields only (no mock values). Empty cells indicate LinkedIn/Apify did not provide that field.</p>
+          </div>
+          <div class="row">
+            <button id="ds-btn-contacts" class="chip active" onclick="setDataView('contacts')">Contacts Data (<span id="ds-ct-count">0</span>)</button>
+            <button id="ds-btn-leads" class="chip" onclick="setDataView('leads')">Leads &amp; Posts Data (<span id="ds-ld-count">0</span>)</button>
+          </div>
+        </div>
+
+        <div class="toolbar" style="margin-bottom: 12px; gap: 10px;">
+          <div class="row" style="flex: 1; min-width: 240px;">
+            <input id="ds-search" type="search" placeholder="Filter rows by name, role, company, email, location, skill..." oninput="renderDataSheet()" style="max-width: 320px;" />
+            <select id="ds-type-filter" class="sel" onchange="renderDataSheet()">
+              <option value="all">People &amp; Companies</option>
+              <option value="person">People Only</option>
+              <option value="company">Companies Only</option>
+            </select>
+            <select id="ds-status-filter" class="sel hidden" onchange="renderDataSheet()">
+              <option value="all">All Statuses</option>
+              <option value="qualified">Ready to Message</option>
+              <option value="actioned">Sent / Actioned</option>
+              <option value="low_score">Low Fit</option>
+              <option value="ignored">Not a Lead</option>
+              <option value="failed">Failed</option>
+            </select>
+            <label style="display:flex; align-items:center; gap:6px; margin:0; cursor:pointer; font-weight:500;">
+              <input id="ds-wrap" type="checkbox" style="width:auto;" onchange="renderDataSheet()" /> Wrap all columns
+            </label>
+          </div>
+          <div class="row">
+            <button class="btn sm" onclick="downloadExport('csv')">Download CSV</button>
+            <button class="btn sm" onclick="downloadExport('xlsx')">Download Excel (.xlsx)</button>
+            <button class="btn sec sm" onclick="downloadExport('pdf')">Download PDF</button>
+            <button class="btn sec sm" onclick="downloadExport('json')">Download JSON</button>
+            <button class="btn sec sm" onclick="downloadExport('xlsx', 'all')">Both Sheets (.xlsx)</button>
+          </div>
+        </div>
+
+        <div id="ds-meta" class="hint" style="margin-bottom: 8px;"></div>
+        <div id="data-sheet-box"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SETUP -->
+    <section id="tab-setup" class="hidden">
+      <div class="card">
+        <h2>1. Your LinkedIn Account</h2>
+        <p class="hint">Sign in once—your password is never stored, only your active session.</p>
+        <div class="row" style="margin-bottom: 12px;">
+          <span id="setup-li-status" class="status-pill status-neutral">Checking...</span>
+          <button class="btn sec sm" onclick="verifyLinkedIn()">Test Connection</button>
+          <button class="btn sm" onclick="toggleReconnect()">Connect / Switch Account</button>
+        </div>
+        <div id="reconnect-box" class="hidden" style="padding-top: 12px; border-top: 1px solid var(--border);">
+          <div id="pw-login-box">
+            <div class="grid-2">
+              <div>
+                <label>LinkedIn Email</label>
+                <input id="li-email" type="email" placeholder="you@company.com" />
+              </div>
+              <div>
+                <label>LinkedIn Password</label>
+                <input id="li-pass" type="password" placeholder="Your LinkedIn password" />
+              </div>
+            </div>
+            <div class="row" style="margin-bottom: 8px;">
+              <button class="btn sm" onclick="loginWithPassword()">Sign In to LinkedIn</button>
+              <button class="btn sec sm" onclick="toggleCookieMode()">Use cookie instead</button>
+              <button class="btn sec sm" onclick="resetSafetyLock()">Reset Safety Pause</button>
+            </div>
+          </div>
+
+          <div id="pin-box" class="hidden" style="margin-top: 10px; padding: 10px; background: var(--soft); border-radius: 8px;">
+            <label>Enter the verification code LinkedIn sent to your email or phone</label>
+            <div class="row">
+              <input id="li-code" type="text" placeholder="6-digit code" style="max-width: 180px;" />
+              <button class="btn sm" onclick="submitLoginCode()">Verify Code</button>
+            </div>
+          </div>
+
+          <div id="cookie-login-box" class="hidden" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+            <div class="grid-2">
+              <div>
+                <label>Account Label</label>
+                <input id="li-identity" type="text" value="bd-bot-1" />
+              </div>
+              <div>
+                <label>LinkedIn Cookie (<code>li_at</code>)</label>
+                <input id="li-at-input" type="password" placeholder="Paste li_at cookie value" />
+              </div>
+            </div>
+            <button class="btn sm" onclick="saveLinkedIn()">Save Cookie</button>
+          </div>
+        </div>
+        <div id="verify-msg" class="hint" style="margin: 8px 0 0;"></div>
+        <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
+          <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer;">
+            <input id="opt-send-connect" type="checkbox" style="width:auto;" onchange="toggleConnectMode()" />
+            <span>Send LinkedIn connection requests during outreach (keep unchecked for comments only)</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>2. Past Clients You Have Placed</h2>
+        <p class="hint">The assistant uses these examples to write credible replies tailored to your experience.</p>
+        <div class="grid-2">
+          <div><label>Industry</label><input id="cl-industry" placeholder="e.g. FinTech" /></div>
+          <div><label>Role Placed</label><input id="cl-role" placeholder="e.g. Senior Python Developer" /></div>
+          <div><label>Client Name</label><input id="cl-name" placeholder="Client or label" /></div>
+          <div><label>Key Skills</label><input id="cl-skills" placeholder="Python, FastAPI, AWS" /></div>
+        </div>
+        <div class="row" style="margin-bottom: 14px;">
+          <label style="display:flex; align-items:center; gap:6px; margin:0; cursor:pointer;">
+            <input id="cl-anon" type="checkbox" checked style="width:auto;" /> Keep client name private ("a similar client")
+          </label>
+          <button class="btn sm" onclick="addClient()">Add Example</button>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>Industry</th><th>Role</th><th>Client</th><th>Skills</th><th>Privacy</th><th></th></tr></thead>
+            <tbody id="clients-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. What to Search For on LinkedIn</h2>
+        <p class="hint">Enter one search phrase per line (for example: "looking for staffing agency").</p>
+        <textarea id="searches-input" style="min-height: 120px; margin-bottom: 10px;"></textarea>
+        <button class="btn sm" onclick="saveSearches()">Save Search Phrases</button>
+      </div>
+    </section>
+
+    <!-- TAB 3: ACTIVITY -->
+    <section id="tab-activity" class="hidden">
+      <div class="card">
+        <div class="row" style="justify-content: space-between; margin-bottom: 8px;">
+          <div>
+            <h2>Recent Activity &amp; Alerts</h2>
+            <p class="hint" style="margin-bottom:0;">See messages sent, replies received, and system checks.</p>
+          </div>
+          <button class="btn sec sm" onclick="testTelegram()">Send Test Telegram Message</button>
+        </div>
+        <div id="activity-list" style="margin-top: 12px;"></div>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    let state = null;
+    let activeTab = 'leads';
+    let leadFilter = 'ready';
+    let dataView = 'contacts';
+
+    function esc(v) {
+      return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+
+    function notify(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+      clearTimeout(window.__tt);
+      window.__tt = setTimeout(() => el.classList.add('hidden'), 4200);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Request failed');
+      return data;
+    }
+
+    function goTab(tab) {
+      activeTab = tab;
+      document.querySelector('.shell').classList.toggle('wide', tab === 'data');
+      ['leads', 'contacts', 'data', 'setup', 'activity'].forEach(t => {
+        document.getElementById('nav-' + t).className = (t === tab ? 'active' : '');
+        document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
+      });
+      if (tab === 'data') renderDataSheet();
+    }
+
+    function setFilter(f) {
+      leadFilter = f;
+      ['ready', 'all', 'sent'].forEach(k => {
+        document.getElementById('f-' + k).className = 'chip ' + (k === f ? 'active' : '');
+      });
+      if (state) renderLeads(state.leads || []);
+    }
+
+    function toggleReconnect() {
+      document.getElementById('reconnect-box').classList.toggle('hidden');
+    }
+
+    function toggleCookieMode() {
+      document.getElementById('cookie-login-box').classList.toggle('hidden');
+    }
+
+    async function loginWithPassword() {
+      const email = document.getElementById('li-email').value.trim();
+      const password = document.getElementById('li-pass').value;
+      const identity_name = document.getElementById('li-identity').value.trim() || 'bd-bot-1';
+      const msg = document.getElementById('verify-msg');
+      if (!email || !password) {
+        notify('Enter your LinkedIn email and password.');
+        return;
+      }
+      msg.textContent = 'Signing into LinkedIn...';
+      try {
+        const res = await api('/api/linkedin/login', {
+          method: 'POST',
+          body: JSON.stringify({ identity_name, email, password }),
+        });
+        document.getElementById('li-pass').value = '';
+        if (res.status === 'connected') {
+          document.getElementById('pin-box').classList.add('hidden');
+          msg.textContent = res.detail;
+          notify('LinkedIn connected!');
+          await refreshState();
+        } else if (res.status === 'needs_code') {
+          document.getElementById('pin-box').classList.remove('hidden');
+          msg.textContent = res.detail;
+          notify('Enter the verification code sent by LinkedIn.');
+        } else {
+          msg.textContent = res.detail || 'Could not sign in.';
+          if (res.status === 'challenge') {
+            document.getElementById('cookie-login-box').classList.remove('hidden');
+          }
+        }
+      } catch (e) {
+        document.getElementById('li-pass').value = '';
+        msg.textContent = 'Sign-in error: ' + e.message;
+        notify(e.message);
+      }
+    }
+
+    async function submitLoginCode() {
+      const code = document.getElementById('li-code').value.trim();
+      const msg = document.getElementById('verify-msg');
+      if (!code) { notify('Enter the verification code.'); return; }
+      msg.textContent = 'Verifying code...';
+      try {
+        const res = await api('/api/linkedin/login-code', {
+          method: 'POST',
+          body: JSON.stringify({ code }),
+        });
+        document.getElementById('li-code').value = '';
+        document.getElementById('pin-box').classList.add('hidden');
+        msg.textContent = res.detail;
+        notify('LinkedIn connected!');
+        await refreshState();
+      } catch (e) {
+        msg.textContent = e.message;
+        notify(e.message);
+      }
+    }
+
+    function statusBadge(st, score) {
+      if (st === 'qualified') return `<span class="status-pill status-ok">Ready to Message${score ? ` (${score}/10)` : ''}</span>`;
+      if (st === 'actioned') return `<span class="status-pill status-ok">Sent</span>`;
+      if (st === 'new') return `<span class="status-pill status-warn">Checking...</span>`;
+      if (st === 'low_score') return `<span class="status-pill status-neutral">Low Fit</span>`;
+      if (st === 'ignored') return `<span class="status-pill status-neutral">Not a Lead</span>`;
+      return `<span class="status-pill status-neutral">${esc(st)}</span>`;
+    }
+
+    async function refreshState() {
+      try {
+        const s = await api('/api/state');
+        state = s;
+
+        const liOk = s.flags.cookie_connected;
+        const badge = document.getElementById('li-badge');
+        badge.textContent = liOk ? 'LinkedIn: Connected' : 'LinkedIn: Not Connected';
+        badge.className = 'status-pill ' + (liOk ? 'status-ok' : 'status-warn');
+
+        const sBadge = document.getElementById('setup-li-status');
+        sBadge.textContent = liOk ? `Connected (${s.flags.identity_name})` : 'Not Connected';
+        sBadge.className = 'status-pill ' + (liOk ? 'status-ok' : 'status-warn');
+
+        const actionsOn = s.flags.enable_linkedin_actions;
+        const safeBtn = document.getElementById('btn-safe-mode');
+        safeBtn.textContent = actionsOn ? 'Sending: ON' : 'Sending: OFF (Safe Mode)';
+        safeBtn.className = actionsOn ? 'btn warn' : 'btn sec';
+        const connectBox = document.getElementById('opt-send-connect');
+        if (connectBox) connectBox.checked = Boolean(s.flags.enable_linkedin_connect);
+
+        const leads = s.leads || [];
+        document.getElementById('st-ready').textContent = leads.filter(l => l.status === 'qualified').length;
+        document.getElementById('st-total').textContent = leads.length;
+        document.getElementById('st-sent').textContent = leads.filter(l => l.status === 'actioned').length;
+
+        if (document.activeElement !== document.getElementById('searches-input')) {
+          document.getElementById('searches-input').value = (s.searches || []).join('\n');
+        }
+
+        renderLeads(leads);
+        renderContacts(s.prospects || []);
+        renderDataSheet();
+        renderClients(s.clients || []);
+        renderActivity(s.actions || [], s.replies || [], s.audit_log || []);
+      } catch (e) {
+        notify('Could not refresh: ' + e.message);
+      }
+    }
+
+    function renderLeads(leads) {
+      const box = document.getElementById('leads-list');
+      let list = leads;
+      if (leadFilter === 'ready') list = leads.filter(l => l.status === 'qualified');
+      if (leadFilter === 'sent') list = leads.filter(l => l.status === 'actioned');
+
+      if (!list.length) {
+        const msg = leadFilter === 'ready'
+          ? 'No ready leads right now. Click <strong>Find New Leads Now</strong> above or switch to <strong>All Checked Posts</strong>.'
+          : 'Nothing here yet. Click <strong>Find New Leads Now</strong> to search LinkedIn.';
+        box.innerHTML = `<div class="empty">${msg}</div>`;
+        return;
+      }
+
+      box.innerHTML = list.map(l => {
+        const shortText = (l.post_text || '').length > 260 ? l.post_text.slice(0, 260) + '...' : (l.post_text || '');
+        const hasDraft = Boolean(l.drafted_comment || l.drafted_dm);
+        return `
+          <div class="lead">
+            <div class="lead-head">
+              <div>
+                <div class="lead-name">${esc(l.author_name || 'LinkedIn User')}</div>
+                <div class="lead-role">${esc(l.author_headline || '')}</div>
+              </div>
+              ${statusBadge(l.status, l.lead_score)}
+            </div>
+            <div class="lead-body">${esc(shortText)}</div>
+            ${hasDraft ? `
+              <div class="draft-box">
+                ${l.matched_client_name ? `<div class="hint" style="margin-bottom:8px;">Matched experience: <strong>${esc(l.matched_client_name)}</strong></div>` : ''}
+                <div style="margin-bottom:8px;">
+                  <label>Suggested Comment</label>
+                  <textarea id="dc-${l.id}">${esc(l.drafted_comment || '')}</textarea>
+                </div>
+                <div>
+                  <label>Suggested Direct Message</label>
+                  <textarea id="dd-${l.id}" style="min-height:56px;">${esc(l.drafted_dm || '')}</textarea>
+                </div>
+              </div>
+            ` : ''}
+            <div class="row">
+              ${l.post_url ? `<a class="btn sec sm" href="${esc(l.post_url)}" target="_blank">Open Post</a>` : ''}
+              ${l.status === 'qualified' ? `<button class="btn sm" onclick="sendReply(${l.id})">Approve &amp; Send on LinkedIn</button>` : ''}
+              ${l.status !== 'qualified' ? `<button class="btn sec sm" onclick="recheck(${l.id})">Re-check</button>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderClients(clients) {
+      const tb = document.getElementById('clients-tbody');
+      if (!clients.length) {
+        tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted);">No examples added yet.</td></tr>';
+        return;
+      }
+      tb.innerHTML = clients.map(c => `
+        <tr>
+          <td>${esc(c.industry)}</td>
+          <td>${esc(c.role_placed)}</td>
+          <td>${esc(c.client_name)}</td>
+          <td>${esc((c.key_skills || []).join(', '))}</td>
+          <td>${c.anonymised ? 'Private' : 'Public'}</td>
+          <td><button class="btn sec sm" onclick="removeClient(${c.id})">Remove</button></td>
+        </tr>
+      `).join('');
+    }
+
+    function renderActivity(actions, replies, logs) {
+      const box = document.getElementById('activity-list');
+      const items = [];
+      replies.forEach(r => items.push({ time: r.replied_at || '', type: 'Reply Received', text: `${r.author_name || 'Someone'}: ${r.reply_text}` }));
+      actions.forEach(a => items.push({ time: a.created_at || '', type: `Outreach (${a.action_type})`, text: `Post #${a.post_id} — ${a.status}${a.error ? ': ' + a.error : ''}` }));
+      logs.slice(0, 15).forEach(g => items.push({ time: g.created_at || '', type: g.level, text: g.message }));
+
+      if (!items.length) {
+        box.innerHTML = '<div class="empty">No activity yet.</div>';
+        return;
+      }
+      box.innerHTML = `<table><thead><tr><th>When</th><th>Event</th><th>Details</th></tr></thead><tbody>` +
+        items.map(i => `
+          <tr>
+            <td style="white-space:nowrap; color:var(--muted);">${esc((i.time || '').slice(0,16).replace('T',' '))}</td>
+            <td><strong>${esc(i.type)}</strong></td>
+            <td>${esc(i.text)}</td>
+          </tr>
+        `).join('') + '</tbody></table>';
+    }
+
+    async function findNewLeads() {
+      try {
+        if (state && !state.flags.enable_linkedin_scraping) {
+          await api('/api/settings/gates', { method: 'POST', body: JSON.stringify({ enable_linkedin_scraping: true }) });
+        }
+        await api('/trigger/watcher', { method: 'POST' });
+        notify('Searching LinkedIn for new posts. Results will appear in ~30–60 seconds.');
+        setTimeout(refreshState, 4000);
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function toggleSafeMode() {
+      if (!state) return;
+      const next = !state.flags.enable_linkedin_actions;
+      try {
+        await api('/api/settings/gates', { method: 'POST', body: JSON.stringify({ enable_linkedin_actions: next }) });
+        notify(next ? 'Sending is now ON. You can approve replies on leads.' : 'Safe Mode ON. Nothing will be sent to LinkedIn.');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function toggleConnectMode() {
+      const box = document.getElementById('opt-send-connect');
+      const next = Boolean(box && box.checked);
+      try {
+        await api('/api/settings/gates', { method: 'POST', body: JSON.stringify({ enable_linkedin_connect: next }) });
+        notify(next ? 'Connection requests enabled.' : 'Connection requests disabled (comments only).');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function saveLinkedIn() {
+      const identity_name = document.getElementById('li-identity').value.trim();
+      const li_at = document.getElementById('li-at-input').value.trim();
+      try {
+        await api('/api/linkedin/connect', { method: 'POST', body: JSON.stringify({ identity_name, li_at }) });
+        document.getElementById('li-at-input').value = '';
+        notify('LinkedIn cookie saved. Testing connection...');
+        await verifyLinkedIn();
+      } catch (e) { notify('Could not save: ' + e.message); }
+    }
+
+    async function verifyLinkedIn() {
+      const msg = document.getElementById('verify-msg');
+      msg.textContent = 'Checking LinkedIn connection...';
+      try {
+        const res = await api('/api/linkedin/verify', { method: 'POST' });
+        msg.textContent = res.connected ? 'Connected! Your LinkedIn feed opened normally.' : ('Not connected: ' + res.detail);
+        notify(res.connected ? 'LinkedIn connection verified.' : 'LinkedIn session needs login.');
+        await refreshState();
+      } catch (e) { msg.textContent = 'Check failed: ' + e.message; }
+    }
+
+    async function resetSafetyLock() {
+      try {
+        await api('/api/linkedin/reset-breaker', { method: 'POST' });
+        notify('Safety pause cleared.');
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function addClient() {
+      const industry = document.getElementById('cl-industry').value.trim();
+      const role_placed = document.getElementById('cl-role').value.trim();
+      const client_name = document.getElementById('cl-name').value.trim();
+      const key_skills = document.getElementById('cl-skills').value.split(/[|,]/).map(s => s.trim()).filter(Boolean);
+      const anonymised = document.getElementById('cl-anon').checked;
+      if (!industry || !role_placed || !client_name) {
+        notify('Please fill Industry, Role Placed, and Client Name.');
+        return;
+      }
+      try {
+        await api('/api/clients', { method: 'POST', body: JSON.stringify({ industry, role_placed, client_name, key_skills, anonymised }) });
+        document.getElementById('cl-industry').value = '';
+        document.getElementById('cl-role').value = '';
+        document.getElementById('cl-name').value = '';
+        document.getElementById('cl-skills').value = '';
+        notify('Added placement example.');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function removeClient(id) {
+      try {
+        await api('/api/clients/' + id, { method: 'DELETE' });
+        notify('Removed placement.');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function saveSearches() {
+      const queries = document.getElementById('searches-input').value.split('\n').map(s => s.trim()).filter(Boolean);
+      try {
+        await api('/api/searches', { method: 'PUT', body: JSON.stringify({ queries }) });
+        notify('Saved search phrases.');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function recheck(postId) {
+      try {
+        await api(`/api/posts/${postId}/analyse`, { method: 'POST' });
+        notify('Re-checking post...');
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function sendReply(postId) {
+      const c = document.getElementById(`dc-${postId}`);
+      const d = document.getElementById(`dd-${postId}`);
+      try {
+        await api(`/api/posts/${postId}/outreach`, {
+          method: 'POST',
+          body: JSON.stringify({ comment_override: c ? c.value : null, dm_override: d ? d.value : null }),
+        });
+        notify(
+          state && state.flags && state.flags.enable_linkedin_connect
+            ? 'Queued! Posting comment now (takes ~15s, then waits 1–3 min before connecting). Check Activity tab for progress.'
+            : 'Queued! Posting comment now (takes ~15–20s). Connection requests are OFF. Check Activity tab for progress.'
+        );
+        setTimeout(refreshState, 6000);
+      } catch (e) { notify(e.message); }
+    }
+
+    async function testTelegram() {
+      try {
+        await api('/api/test-telegram', { method: 'POST' });
+        notify('Test alert sent to Telegram.');
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    function setDataView(view) {
+      dataView = view;
+      document.getElementById('ds-btn-contacts').className = 'chip ' + (view === 'contacts' ? 'active' : '');
+      document.getElementById('ds-btn-leads').className = 'chip ' + (view === 'leads' ? 'active' : '');
+      document.getElementById('ds-status-filter').classList.toggle('hidden', view !== 'leads');
+      renderDataSheet();
+    }
+
+    function formatSheetCell(key, val) {
+      if (val === null || val === undefined || val === '') {
+        return '<span style="color:#cbd5e1;">—</span>';
+      }
+      const s = String(val);
+      if (key === 'record_type') {
+        const cls = s === 'Company' ? 'status-warn' : 'status-ok';
+        return `<span class="status-pill ${cls}" style="padding:2px 8px;font-size:11px;">${esc(s)}</span>`;
+      }
+      if (key === 'email' && s.includes('@')) {
+        return `<a class="link" href="mailto:${esc(s)}">${esc(s)}</a>`;
+      }
+      if (key === 'phone') {
+        return `<a class="link" href="tel:${esc(s.replace(/[^+0-9]/g, ''))}">${esc(s)}</a>`;
+      }
+      if ((s.startsWith('https://') || s.startsWith('http://')) && !s.includes(' ')) {
+        let label = s.replace(/^https?:\/\/(www\.)?/, '').replace(/\/.*$/, '');
+        if (key === 'linkedin_profile_url' || key === 'author_profile_url') label = 'LinkedIn profile';
+        else if (key === 'company_linkedin') label = 'LinkedIn company page';
+        else if (key === 'post_url') label = 'LinkedIn post';
+        return `<a class="link" href="${esc(s)}" target="_blank" rel="noopener" title="${esc(s)}">${esc(label)}</a>`;
+      }
+      if (key === 'extracted_links') {
+        const first = s.split(',')[0].trim();
+        if (first.startsWith('http')) {
+          const dom = first.replace(/^https?:\/\/(www\.)?/, '');
+          return `<a class="link" href="${esc(first)}" target="_blank" rel="noopener" title="${esc(s)}">${esc(dom)}</a>`;
+        }
+      }
+      return `<span title="${esc(s)}">${esc(s)}</span>`;
+    }
+
+    function renderDataSheet() {
+      if (!state) return;
+      const contacts = state.structured_contacts || [];
+      const leads = state.structured_leads || [];
+      document.getElementById('ds-ct-count').textContent = contacts.length;
+      document.getElementById('ds-ld-count').textContent = leads.length;
+
+      const cols = (state.data_columns && state.data_columns[dataView]) || [];
+      const rawRows = dataView === 'contacts' ? contacts : leads;
+      const q = (document.getElementById('ds-search')?.value || '').trim().toLowerCase();
+      const typeVal = (document.getElementById('ds-type-filter')?.value || 'all').toLowerCase();
+      const statusVal = document.getElementById('ds-status-filter')?.value || 'all';
+      const wrap = Boolean(document.getElementById('ds-wrap')?.checked);
+      const wrapKeys = new Set(['industry', 'technologies', 'skills', 'reason', 'outreach_status']);
+
+      const filtered = rawRows.filter(r => {
+        if (typeVal !== 'all' && String(r.record_type || '').toLowerCase() !== typeVal) return false;
+        if (dataView === 'leads' && statusVal !== 'all' && r.status !== statusVal) return false;
+        if (!q) return true;
+        return cols.some(c => String(r[c.key] ?? '').toLowerCase().includes(q));
+      });
+
+      const meta = document.getElementById('ds-meta');
+      meta.textContent = `Showing ${filtered.length} of ${rawRows.length} rows (${cols.length} validated columns)`;
+
+      const box = document.getElementById('data-sheet-box');
+      if (!filtered.length) {
+        box.innerHTML = '<div class="empty">No matching rows found for this view.</div>';
+        return;
+      }
+
+      const thead = '<thead><tr><th class="col-num">#</th>' +
+        cols.map(c => `<th>${esc(c.label)}</th>`).join('') + '</tr></thead>';
+      const tbody = '<tbody>' + filtered.map((r, i) =>
+        `<tr><td class="col-num">${i + 1}</td>` +
+        cols.map(c => `<td class="${wrapKeys.has(c.key) ? 'wrap-list' : ''}">${formatSheetCell(c.key, r[c.key])}</td>`).join('') +
+        '</tr>'
+      ).join('') + '</tbody>';
+
+      box.innerHTML = `<div class="sheet-wrap"><table class="sheet-table${wrap ? ' wrap-cells' : ''}">${thead}${tbody}</table></div>`;
+    }
+
+    function downloadExport(format, datasetOverride) {
+      const ds = datasetOverride || dataView;
+      const q = (document.getElementById('ds-search')?.value || '').trim();
+      const typeVal = (document.getElementById('ds-type-filter')?.value || 'all').toLowerCase();
+      const status = document.getElementById('ds-status-filter')?.value || 'all';
+      const params = new URLSearchParams({ dataset: ds, format });
+      if (q && activeTab === 'data') params.set('q', q);
+      if (typeVal !== 'all' && activeTab === 'data') params.set('record_type', typeVal);
+      if (ds === 'leads' && status && status !== 'all' && activeTab === 'data') params.set('status', status);
+      window.location.href = '/api/export?' + params.toString();
+    }
+
+    function renderContacts(prospects) {
+      document.getElementById('ct-count').textContent = prospects.length;
+      const box = document.getElementById('contacts-list');
+      if (!prospects.length) {
+        box.innerHTML = '<div class="empty">No contacts saved yet. Enter titles/industries above and click <strong>Find Contacts Now</strong>.</div>';
+        return;
+      }
+      box.innerHTML = `<div style="overflow-x:auto;"><table><thead><tr><th>Type</th><th>Name</th><th>Position / Role</th><th>Company</th><th>Email</th><th>Email Status</th><th>Phone</th><th>Location</th><th>Profile / Page</th></tr></thead><tbody>` +
+        prospects.map(p => {
+          const isComp = p.record_type === 'Company';
+          const linkUrl = p.linkedin_profile_url || p.company_linkedin || '';
+          const linkLabel = isComp ? 'LinkedIn company page' : 'LinkedIn profile';
+          return `
+            <tr>
+              <td><span class="status-pill ${isComp ? 'status-warn' : 'status-ok'}" style="padding:2px 8px;font-size:11px;">${esc(p.record_type || 'Person')}</span></td>
+              <td><strong>${esc(p.name || '—')}</strong></td>
+              <td>${esc(p.headline || '—')}</td>
+              <td>${esc(p.company || '—')}${p.followers ? `<div style="font-size:11px;color:var(--muted);">${esc(p.followers)} followers</div>` : ''}${p.company_industry ? `<div style="font-size:11px;color:var(--muted);">${esc(p.company_industry)}</div>` : ''}</td>
+              <td>${p.email ? `<a class="link" href="mailto:${esc(p.email)}">${esc(p.email)}</a>` : '<span style="color:var(--muted);">—</span>'}</td>
+              <td>${esc(p.email_status || '—')}</td>
+              <td>${esc(p.phone || '—')}</td>
+              <td>${esc(p.location || '—')}</td>
+              <td>${linkUrl && linkUrl.startsWith('http') ? `<a class="link" href="${esc(linkUrl)}" target="_blank" rel="noopener">${esc(linkLabel)}</a>` : '<span style="color:var(--muted);">—</span>'}</td>
+            </tr>
+          `;
+        }).join('') + '</tbody></table></div>';
+    }
+
+    async function findContacts() {
+      const splitCsv = id => document.getElementById(id).value.split(',').map(s => s.trim()).filter(Boolean);
+      const titles = splitCsv('ct-titles');
+      const industries = splitCsv('ct-industries');
+      const countries = splitCsv('ct-countries');
+      const total_results = Math.min(50, Math.max(1, parseInt(document.getElementById('ct-limit').value || '10', 10)));
+      if (!titles.length && !industries.length && !countries.length) {
+        notify('Enter at least one Job Title, Industry, or Country.');
+        return;
+      }
+      try {
+        await api('/api/leads/find-b2b', {
+          method: 'POST',
+          body: JSON.stringify({ titles, industries, countries, has_email: true, total_results }),
+        });
+        notify('Searching for contacts... Results will appear here in ~30–60 seconds.');
+        setTimeout(refreshState, 5000);
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    refreshState();
+    setInterval(refreshState, 8000);
+  </script>
+</body>
+</html>
+"""

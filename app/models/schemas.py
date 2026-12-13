@@ -132,6 +132,13 @@ class OutreachExecuteRequest(BaseModel):
     dm_override: Optional[str] = None
 
 
+class DraftUpdateRequest(BaseModel):
+    """Save user-edited comment and/or DM drafts for a post."""
+
+    drafted_comment: Optional[str] = None
+    drafted_dm: Optional[str] = None
+
+
 class LeadFinderRequest(BaseModel):
     """Filter inputs for pipelinelabs/lead-scraper-apollo-zoominfo-lusha-ppe."""
 

@@ -423,7 +423,8 @@ def execute_outreach(
     llm_raw = row.get("llm_raw") or {}
     match_json = json.dumps(llm_raw.get("match") or {})
 
-    comment_text = (comment_override or llm_raw.get("drafted_comment") or "").strip()
+    raw_comment = comment_override if comment_override is not None else llm_raw.get("drafted_comment")
+    comment_text = (raw_comment or "").strip()
     if not comment_text:
         comment_prompt = load_prompt(
             "draft_comment.md",
@@ -433,8 +434,9 @@ def execute_outreach(
         )
         comment_text = asyncio.run(call_llm(comment_prompt, temperature=0.4, max_tokens=220))
 
-    dm_text = (dm_override or llm_raw.get("drafted_dm") or "").strip()[:400]
-    if not dm_text:
+    raw_dm = dm_override if dm_override is not None else llm_raw.get("drafted_dm")
+    dm_text = (raw_dm or "").strip()[:400]
+    if not dm_text and raw_dm is None:
         dm_prompt = load_prompt(
             "draft_dm.md",
             post_text=row["post_text"],

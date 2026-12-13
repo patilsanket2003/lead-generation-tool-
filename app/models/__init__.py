@@ -7,6 +7,7 @@ import logging
 import os
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, AsyncIterator, Iterator, Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from dotenv import load_dotenv
 import redis
@@ -30,6 +31,15 @@ def _raw_database_url() -> str:
     return url
 
 
+def _needs_ssl(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    if params.get("sslmode") in {"require", "verify-ca", "verify-full"}:
+        return True
+    return host.endswith(".supabase.co") or host.endswith(".supabase.com")
+
+
 def get_sync_database_url() -> str:
     """Normalize DATABASE_URL for synchronous SQLAlchemy/psycopg2 usage."""
     url = _raw_database_url()
@@ -39,7 +49,11 @@ def get_sync_database_url() -> str:
         url = url.replace("+asyncpg", "+psycopg2", 1)
     elif url.startswith("postgresql://"):
         url = url.replace("postgresql://", "postgresql+psycopg2://", 1)
-    return url
+    parsed = urlparse(url)
+    params = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k.lower() != "pgbouncer"]
+    if _needs_ssl(url) and not any(k.lower() == "sslmode" for k, _ in params):
+        params.append(("sslmode", "require"))
+    return urlunparse(parsed._replace(query=urlencode(params)))
 
 
 def get_async_database_url() -> str:
@@ -51,7 +65,13 @@ def get_async_database_url() -> str:
         url = url.replace("+psycopg2", "+asyncpg", 1)
     elif url.startswith("postgresql://"):
         url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    return url
+    parsed = urlparse(url)
+    params = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() not in {"sslmode", "pgbouncer"}
+    ]
+    return urlunparse(parsed._replace(query=urlencode(params)))
 
 
 def get_sync_engine() -> Engine:
@@ -66,7 +86,18 @@ def get_async_engine() -> AsyncEngine:
     """Return a cached asynchronous SQLAlchemy engine."""
     global _async_engine
     if _async_engine is None:
-        _async_engine = create_async_engine(get_async_database_url(), pool_pre_ping=True)
+        raw_url = _raw_database_url()
+        parsed = urlparse(raw_url)
+        connect_args: dict[str, Any] = {}
+        if _needs_ssl(raw_url):
+            connect_args["ssl"] = "require"
+        if parsed.port == 6543 or (parsed.hostname or "").lower().endswith(".pooler.supabase.com"):
+            connect_args["statement_cache_size"] = 0
+        _async_engine = create_async_engine(
+            get_async_database_url(),
+            pool_pre_ping=True,
+            connect_args=connect_args,
+        )
     return _async_engine
 
 

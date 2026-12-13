@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
+import hmac
 import json
 import os
 from pathlib import Path
@@ -12,8 +14,8 @@ from typing import Any, Optional
 import redis.asyncio as aioredis
 import yaml
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse, Response
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from sqlalchemy import text
 
 from app.models import (
@@ -26,6 +28,7 @@ from app.models import (
 from app.models.schemas import (
     ApifyWebhookPayload,
     ClientPlacementCreate,
+    DraftUpdateRequest,
     GatesUpdateRequest,
     HealthResponse,
     LeadFinderRequest,
@@ -63,12 +66,40 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_PATH = PROJECT_ROOT / ".env"
 CSV_PATH = PROJECT_ROOT / "db" / "seed_clients.csv"
 RATE_LIMITS_PATH = PROJECT_ROOT / "config" / "rate_limits.yaml"
+LOGO_PATH = Path(__file__).resolve().parent / "static" / "zodiac-logo.webp"
 
 app = FastAPI(
     title="BD Agent API",
     version="0.2.0",
     description="LinkedIn staffing BD orchestration API and live Command Center UI.",
 )
+
+_PUBLIC_PATHS = {"/health", "/live", "/webhook/apify", "/webhook/telegram"}
+
+
+@app.middleware("http")
+async def _dashboard_basic_auth(request: Request, call_next: Any) -> Response:
+    """Protect the dashboard and management APIs when DASHBOARD_PASSWORD is set."""
+    expected_pw = os.getenv("DASHBOARD_PASSWORD", "").strip()
+    if not expected_pw or request.url.path in _PUBLIC_PATHS:
+        return await call_next(request)
+
+    expected_user = os.getenv("DASHBOARD_USERNAME", "admin").strip() or "admin"
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Basic "):
+        try:
+            decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
+            user, _, pw = decoded.partition(":")
+            if hmac.compare_digest(user, expected_user) and hmac.compare_digest(pw, expected_pw):
+                return await call_next(request)
+        except Exception:
+            pass
+
+    return JSONResponse(
+        status_code=401,
+        content={"detail": "Authentication required"},
+        headers={"WWW-Authenticate": 'Basic realm="LinkedIn Lead Assistant"'},
+    )
 
 _pending_login: dict[str, Any] = {"browser": None, "identity": None}
 
@@ -158,6 +189,20 @@ def _sync_clients_csv(rows: list[dict[str, Any]]) -> None:
 async def dashboard() -> HTMLResponse:
     """Serve the self-contained BD Agent Command Center UI."""
     return HTMLResponse(content=DASHBOARD_HTML)
+
+
+@app.get("/static/zodiac-logo.webp")
+async def zodiac_logo() -> FileResponse:
+    """Serve the Zodiac HR Consultants logo for header and background watermark."""
+    if not LOGO_PATH.exists():
+        raise HTTPException(status_code=404, detail="Logo not found.")
+    return FileResponse(LOGO_PATH, media_type="image/webp")
+
+
+@app.get("/live")
+async def live() -> dict[str, str]:
+    """Container liveness probe for cloud platforms."""
+    return {"status": "alive"}
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -1030,6 +1075,67 @@ async def trigger_post_enrich(post_id: int) -> TriggerResponse:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+async def _save_post_drafts(
+    post_id: int,
+    drafted_comment: Optional[str] = None,
+    drafted_dm: Optional[str] = None,
+) -> dict[str, Any]:
+    """Persist edited comment/DM drafts into the post's latest analyses.llm_raw row."""
+    async with get_async_session() as session:
+        post_exists = (
+            await session.execute(text("SELECT id FROM posts WHERE id = :post_id"), {"post_id": post_id})
+        ).first()
+        if post_exists is None:
+            raise HTTPException(status_code=404, detail="Post not found.")
+
+        analysis_row = (
+            await session.execute(
+                text(
+                    "SELECT id, llm_raw FROM analyses "
+                    "WHERE post_id = :post_id ORDER BY id DESC LIMIT 1"
+                ),
+                {"post_id": post_id},
+            )
+        ).mappings().first()
+
+        llm_raw = dict(analysis_row["llm_raw"] or {}) if analysis_row else {}
+        if drafted_comment is not None:
+            llm_raw["drafted_comment"] = drafted_comment.strip()
+        if drafted_dm is not None:
+            llm_raw["drafted_dm"] = drafted_dm.strip()[:400]
+
+        if analysis_row:
+            await session.execute(
+                text("UPDATE analyses SET llm_raw = CAST(:llm_raw AS jsonb) WHERE id = :id"),
+                {"id": analysis_row["id"], "llm_raw": json.dumps(llm_raw)},
+            )
+        else:
+            await session.execute(
+                text(
+                    "INSERT INTO analyses (post_id, lead_score, llm_raw) "
+                    "VALUES (:post_id, 0, CAST(:llm_raw AS jsonb))"
+                ),
+                {"post_id": post_id, "llm_raw": json.dumps(llm_raw)},
+            )
+    return {
+        "post_id": post_id,
+        "drafted_comment": llm_raw.get("drafted_comment") or "",
+        "drafted_dm": llm_raw.get("drafted_dm") or "",
+    }
+
+
+@app.put("/api/posts/{post_id}/drafts")
+async def save_post_drafts(post_id: int, payload: DraftUpdateRequest) -> dict[str, Any]:
+    """Save user edits to the suggested LinkedIn comment and DM for a post."""
+    saved = await _save_post_drafts(
+        post_id,
+        drafted_comment=payload.drafted_comment,
+        drafted_dm=payload.drafted_dm,
+    )
+    await write_audit_log_async("INFO", "api", f"Saved edited comment/DM draft for post #{post_id}.")
+    return {"status": "ok", **saved}
+
+
 @app.post("/api/posts/{post_id}/outreach", response_model=TriggerResponse)
 async def trigger_post_outreach(
     post_id: int,
@@ -1051,8 +1157,12 @@ async def trigger_post_outreach(
     try:
         comment_override = payload.comment_override if payload else None
         dm_override = payload.dm_override if payload else None
+        if comment_override is not None or dm_override is not None:
+            await _save_post_drafts(post_id, drafted_comment=comment_override, drafted_dm=dm_override)
         res = execute_outreach.delay(post_id, comment_override=comment_override, dm_override=dm_override)
         return TriggerResponse(status="enqueued", task_id=str(res.id))
+    except HTTPException:
+        raise
     except Exception as exc:
         await write_audit_log_async("ERROR", "api", f"Manual outreach failed for {post_id}: {exc}")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -1220,174 +1330,329 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LinkedIn Lead Assistant</title>
+  <link rel="icon" type="image/webp" href="/static/zodiac-logo.webp" />
   <style>
     :root {
-      --bg: #f6f8fb;
-      --card: #ffffff;
-      --soft: #f1f5f9;
-      --border: #e2e8f0;
+      --bg: #f1f5f9;
+      --card: rgba(255, 255, 255, 0.36);
+      --soft: rgba(255, 255, 255, 0.24);
+      --soft-hover: rgba(255, 255, 255, 0.46);
+      --border: rgba(203, 213, 225, 0.58);
+      --border-strong: rgba(148, 163, 184, 0.52);
+      --glass-border: rgba(255, 255, 255, 0.72);
+      --glass-shadow: 0 8px 26px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+      --glass-blur: blur(3.5px) saturate(145%);
       --text: #0f172a;
-      --muted: #64748b;
+      --text-secondary: #1e293b;
+      --muted: #475569;
       --primary: #2563eb;
       --primary-hover: #1d4ed8;
-      --ok-bg: #dcfce7;
-      --ok-text: #166534;
-      --warn-bg: #fef3c7;
-      --warn-text: #92400e;
-      --err-bg: #fee2e2;
-      --err-text: #991b1b;
+      --primary-soft: rgba(239, 246, 255, 0.72);
+      --ok-bg: rgba(236, 253, 245, 0.78);
+      --ok-text: #047857;
+      --ok-border: rgba(167, 243, 208, 0.85);
+      --warn-bg: rgba(255, 251, 235, 0.78);
+      --warn-text: #b45309;
+      --warn-border: rgba(253, 230, 138, 0.85);
+      --err-bg: rgba(254, 242, 242, 0.78);
+      --err-text: #b91c1c;
+      --err-border: rgba(254, 202, 202, 0.85);
+      --shadow-sm: 0 2px 10px rgba(15, 23, 42, 0.04);
+      --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.07);
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at 50% 44%, #ffffff 0%, #f1f5f9 62%, #e6edf7 100%);
+      background-attachment: fixed;
       color: var(--text);
       font-size: 14px;
       line-height: 1.5;
+      min-height: 100vh;
+      -webkit-font-smoothing: antialiased;
     }
-    .shell { max-width: 980px; margin: 0 auto; padding: 24px 18px 48px; transition: max-width 0.15s ease; }
-    .shell.wide { max-width: 1400px; }
-    .topbar {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 14px; margin-bottom: 22px;
+    .bg-watermark {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      user-select: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 56px 24px 24px;
     }
-    .brand h1 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; }
-    .brand p { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
-    .nav { display: flex; gap: 6px; background: var(--soft); padding: 4px; border-radius: 10px; border: 1px solid var(--border); }
+    .bg-watermark img {
+      width: min(540px, 70vw);
+      max-height: 70vh;
+      object-fit: contain;
+      opacity: 0.30;
+      filter: saturate(1.12) brightness(1.08);
+      transition: opacity 0.25s ease;
+    }
+    .app-header {
+      position: sticky; top: 0; z-index: 40;
+      background: rgba(255, 255, 255, 0.50);
+      backdrop-filter: blur(12px) saturate(175%);
+      -webkit-backdrop-filter: blur(12px) saturate(175%);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.72);
+      box-shadow: 0 1px 12px rgba(15, 23, 42, 0.05);
+    }
+    .header-inner {
+      max-width: 1200px; margin: 0 auto; padding: 12px 20px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px;
+      transition: max-width 0.15s ease;
+    }
+    .header-inner.wide { max-width: 1440px; }
+    .shell {
+      position: relative; z-index: 1;
+      max-width: 1200px; margin: 0 auto; padding: 22px 20px 56px;
+      background: transparent;
+      transition: max-width 0.15s ease;
+    }
+    .shell.wide { max-width: 1440px; }
+    .brand { display: flex; align-items: center; gap: 11px; }
+    .brand-mark {
+      width: 38px; height: 38px; border-radius: 9px;
+      background: rgba(255, 255, 255, 0.9);
+      border: 1px solid var(--border);
+      padding: 3px;
+      display: inline-flex; align-items: center; justify-content: center;
+      box-shadow: var(--shadow-sm);
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+    .brand-mark img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .brand h1 { margin: 0; font-size: 16.5px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; }
+    .brand p { margin: 1px 0 0; font-size: 12px; color: var(--muted); }
+    .nav {
+      display: flex; flex-wrap: wrap; gap: 4px;
+      background: rgba(241, 245, 249, 0.55); padding: 4px; border-radius: 11px;
+      border: 1px solid rgba(255, 255, 255, 0.75);
+      box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
     .nav button {
-      background: transparent; color: var(--muted); border: 0; padding: 7px 14px;
-      border-radius: 7px; font-size: 13px; font-weight: 600; cursor: pointer;
+      background: transparent; color: var(--muted); border: 0; padding: 6px 13px;
+      border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 6px; transition: all 0.14s ease;
     }
-    .nav button.active { background: var(--card); color: var(--text); box-shadow: 0 1px 2px rgba(15,23,42,0.08); }
+    .nav button:hover { color: var(--text); background: rgba(255, 255, 255, 0.38); }
+    .nav button.active {
+      background: rgba(255, 255, 255, 0.78); color: var(--text);
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    }
+    .nav-count {
+      font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
+      background: var(--border); color: var(--text-secondary);
+    }
+    .nav button.active .nav-count { background: var(--primary-soft); color: var(--primary); }
     .status-pill {
       display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600;
-      padding: 5px 11px; border-radius: 999px;
+      padding: 4px 10px; border-radius: 999px; border: 1px solid transparent; white-space: nowrap;
     }
-    .status-ok { background: var(--ok-bg); color: var(--ok-text); }
-    .status-warn { background: var(--warn-bg); color: var(--warn-text); }
-    .status-err { background: var(--err-bg); color: var(--err-text); }
-    .status-neutral { background: var(--soft); color: var(--muted); }
+    .status-ok { background: var(--ok-bg); color: var(--ok-text); border-color: var(--ok-border); }
+    .status-warn { background: var(--warn-bg); color: var(--warn-text); border-color: var(--warn-border); }
+    .status-err { background: var(--err-bg); color: var(--err-text); border-color: var(--err-border); }
+    .status-neutral { background: var(--soft); color: var(--muted); border-color: var(--border); }
+    .section-head {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 16px;
+    }
+    .section-title { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+    .section-sub { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
     .card {
-      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-      padding: 18px 20px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(15,23,42,0.03);
+      background: var(--card); border: 1px solid var(--glass-border); border-radius: 14px;
+      padding: 18px 20px; margin-bottom: 16px; box-shadow: var(--glass-shadow);
+      backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur);
     }
-    .card h2 { margin: 0 0 4px; font-size: 16px; font-weight: 650; }
+    .card-header {
+      display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between;
+      gap: 12px; margin-bottom: 14px;
+    }
+    .card h2 { margin: 0 0 3px; font-size: 15.5px; font-weight: 650; letter-spacing: -0.01em; }
     .hint { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
     .toolbar {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 12px; margin-bottom: 18px;
+      gap: 12px; margin-bottom: 16px;
     }
     .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .btn {
-      background: var(--primary); color: #fff; border: 0; border-radius: 8px;
-      padding: 9px 15px; font-size: 13px; font-weight: 600; cursor: pointer;
+      background: var(--primary); color: #fff; border: 1px solid transparent; border-radius: 8px;
+      padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
       text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+      transition: background 0.12s ease, border-color 0.12s ease;
     }
     .btn:hover { background: var(--primary-hover); }
-    .btn.sec { background: var(--card); color: var(--text); border: 1px solid var(--border); }
-    .btn.sec:hover { background: var(--soft); }
+    .btn.sec {
+      background: rgba(255, 255, 255, 0.48); color: var(--text);
+      border: 1px solid var(--border-strong);
+      backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);
+    }
+    .btn.sec:hover { background: rgba(255, 255, 255, 0.76); }
     .btn.sm { padding: 6px 11px; font-size: 12px; border-radius: 7px; }
     .btn.warn { background: #d97706; }
     .btn.warn:hover { background: #b45309; }
-    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 18px; }
-    .stat { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
-    .stat-num { font-size: 26px; font-weight: 700; line-height: 1.2; }
-    .stat-lbl { font-size: 12px; color: var(--muted); margin-top: 2px; }
-    .filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
-    .chip {
-      background: var(--card); border: 1px solid var(--border); color: var(--muted);
-      padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+    .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+    @media (max-width: 680px) { .stats { grid-template-columns: 1fr; } }
+    .stat {
+      background: var(--card); border: 1px solid var(--glass-border); border-radius: 14px;
+      padding: 14px 18px; box-shadow: var(--glass-shadow);
+      backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur);
     }
+    .stat-num { font-size: 26px; font-weight: 750; line-height: 1.15; letter-spacing: -0.02em; }
+    .stat-lbl { font-size: 12px; font-weight: 600; color: var(--muted); margin-top: 3px; }
+    .query-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    .query-pill {
+      display: inline-flex; align-items: center; gap: 7px;
+      background: var(--primary-soft); color: #1e40af; border: 1px solid #bfdbfe;
+      padding: 5px 10px 5px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+    }
+    .query-pill button {
+      border: 0; background: rgba(37, 99, 235, 0.12); color: #1e40af;
+      width: 18px; height: 18px; border-radius: 999px; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 13px; line-height: 1; padding: 0;
+    }
+    .query-pill button:hover { background: rgba(37, 99, 235, 0.25); }
+    .query-add-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .query-add-row input { flex: 1; min-width: 240px; }
+    .filters { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      background: rgba(255, 255, 255, 0.45); border: 1px solid var(--glass-border); color: var(--muted);
+      padding: 6px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+      backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);
+      transition: all 0.12s ease;
+    }
+    .chip:hover { border-color: var(--border-strong); color: var(--text); background: rgba(255, 255, 255, 0.72); }
     .chip.active { background: var(--text); color: #fff; border-color: var(--text); }
     .lead {
-      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-      padding: 16px 18px; margin-bottom: 12px;
+      background: var(--card); border: 1px solid var(--glass-border); border-radius: 14px;
+      padding: 18px 20px; margin-bottom: 12px; box-shadow: var(--glass-shadow);
+      backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur);
     }
-    .lead-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
-    .lead-name { font-weight: 650; font-size: 15px; }
-    .lead-role { font-size: 12px; color: var(--muted); }
-    .lead-body { font-size: 13.5px; color: #1e293b; white-space: pre-wrap; margin-bottom: 12px; }
-    .draft-box { background: var(--soft); border-radius: 9px; padding: 12px; margin-bottom: 12px; }
-    label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+    .lead-head {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start;
+      gap: 10px; margin-bottom: 10px;
+    }
+    .lead-name { font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }
+    .lead-role { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+    .lead-body {
+      font-size: 13.5px; color: var(--text-secondary); white-space: pre-wrap;
+      background: rgba(255, 255, 255, 0.22); border: 1px solid rgba(255, 255, 255, 0.62); border-radius: 10px;
+      padding: 10px 12px; margin-bottom: 12px;
+    }
+    .draft-box {
+      background: rgba(255, 255, 255, 0.24); border: 1px solid rgba(255, 255, 255, 0.62); border-radius: 11px;
+      padding: 14px; margin-bottom: 12px;
+    }
+    .draft-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 780px) { .draft-grid { grid-template-columns: 1fr; } }
+    label { display: block; font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 5px; }
     input, textarea {
-      width: 100%; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
-      font-size: 13px; font-family: inherit; background: #fff; color: var(--text);
+      width: 100%; border: 1px solid rgba(148, 163, 184, 0.45); border-radius: 8px; padding: 8px 11px;
+      font-size: 13px; font-family: inherit; background: rgba(255, 255, 255, 0.42); color: var(--text);
+      transition: border-color 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
     }
-    textarea { resize: vertical; min-height: 70px; }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-bottom: 10px; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-    th { font-size: 12px; color: var(--muted); font-weight: 600; }
+    input:focus, textarea:focus, select.sel:focus {
+      outline: none; border-color: var(--primary); background: rgba(255, 255, 255, 0.78);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+    }
+    textarea { resize: vertical; min-height: 82px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 12px; }
+    .setup-grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; background: transparent; }
+    th, td { text-align: left; padding: 10px 11px; border-bottom: 1px solid var(--border); vertical-align: top; background: transparent; }
+    th { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 700; background: rgba(255, 255, 255, 0.44); }
+    tbody tr:hover td { background: rgba(255, 255, 255, 0.42); }
     .hidden { display: none !important; }
     .empty {
-      text-align: center; padding: 34px 16px; color: var(--muted);
-      background: var(--card); border: 1px dashed var(--border); border-radius: 12px;
+      text-align: center; padding: 36px 16px; color: var(--muted);
+      background: var(--card); border: 1px dashed var(--border-strong); border-radius: 14px;
+      box-shadow: var(--glass-shadow);
+      backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur);
     }
     .toast {
-      position: fixed; bottom: 20px; right: 20px; max-width: 380px; z-index: 60;
-      background: var(--text); color: #fff; padding: 11px 15px; border-radius: 10px;
-      font-size: 13px; box-shadow: 0 10px 25px rgba(15,23,42,0.22);
+      position: fixed; bottom: 20px; right: 20px; max-width: 400px; z-index: 60;
+      background: rgba(15, 23, 42, 0.88); color: #fff; padding: 11px 16px; border-radius: 11px;
+      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+      font-size: 13px; font-weight: 500; box-shadow: 0 10px 25px rgba(15,23,42,0.25);
     }
     .sheet-wrap {
-      overflow: auto; max-height: 68vh; border: 1px solid var(--border);
-      border-radius: 10px; background: #fff;
+      overflow: auto; max-height: 68vh; border: 1px solid var(--glass-border);
+      border-radius: 11px; background: rgba(255, 255, 255, 0.34);
+      backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur);
     }
     .sheet-table { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
     .sheet-table th, .sheet-table td {
       border-right: 1px solid var(--border); border-bottom: 1px solid var(--border);
       padding: 8px 10px; text-align: left; vertical-align: top;
       max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      background: transparent;
     }
     .sheet-table.wrap-cells td, .sheet-table td.wrap-list {
       white-space: normal; word-break: break-word; min-width: 220px; max-width: 340px; line-height: 1.4;
     }
     .sheet-table thead th {
-      position: sticky; top: 0; z-index: 3; background: #f8fafc;
-      color: var(--text); font-weight: 650; border-bottom: 2px solid var(--border);
+      position: sticky; top: 0; z-index: 3; background: rgba(255, 255, 255, 0.72);
+      backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+      color: var(--text); font-weight: 700; border-bottom: 2px solid var(--border);
+      text-transform: none; letter-spacing: 0; font-size: 12px;
     }
     .sheet-table th.col-num, .sheet-table td.col-num {
-      position: sticky; left: 0; z-index: 2; background: #f8fafc; color: var(--muted);
+      position: sticky; left: 0; z-index: 2; background: rgba(255, 255, 255, 0.68); color: var(--muted);
       width: 44px; min-width: 44px; text-align: center; font-variant-numeric: tabular-nums;
     }
     .sheet-table thead th.col-num { z-index: 4; }
-    .sheet-table tbody tr:hover td { background: #f1f5f9; }
-    .sheet-table tbody tr:hover td.col-num { background: #e2e8f0; }
-    .link { color: var(--primary); text-decoration: none; font-weight: 500; }
+    .sheet-table tbody tr:hover td { background: rgba(255, 255, 255, 0.44); }
+    .sheet-table tbody tr:hover td.col-num { background: rgba(255, 255, 255, 0.74); }
+    .link { color: var(--primary); text-decoration: none; font-weight: 600; }
     .link:hover { text-decoration: underline; }
     select.sel {
-      border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
-      font-size: 13px; font-family: inherit; background: #fff; color: var(--text);
+      border: 1px solid rgba(148, 163, 184, 0.45); border-radius: 8px; padding: 8px 10px;
+      font-size: 13px; font-family: inherit; background: rgba(255, 255, 255, 0.45); color: var(--text);
     }
   </style>
 </head>
 <body>
-  <div class="shell">
-    <header class="topbar">
+  <div class="bg-watermark" aria-hidden="true">
+    <img src="/static/zodiac-logo.webp" alt="" />
+  </div>
+  <header class="app-header">
+    <div id="header-inner" class="header-inner">
       <div class="brand">
-        <h1>LinkedIn Lead Assistant</h1>
-        <p>Find hiring posts, review AI-written replies, and approve before sending.</p>
+        <div class="brand-mark"><img src="/static/zodiac-logo.webp" alt="Zodiac HR Consultants" /></div>
+        <div>
+          <h1>LinkedIn Lead Assistant</h1>
+          <p>Discover hiring posts, enrich decision makers, and approve outreach.</p>
+        </div>
       </div>
       <div class="row">
         <span id="li-badge" class="status-pill status-neutral">Checking LinkedIn...</span>
         <nav class="nav">
-          <button id="nav-leads" class="active" onclick="goTab('leads')">Leads</button>
-          <button id="nav-contacts" onclick="goTab('contacts')">Contacts</button>
+          <button id="nav-leads" class="active" onclick="goTab('leads')">Leads <span id="nav-leads-cnt" class="nav-count">0</span></button>
+          <button id="nav-contacts" onclick="goTab('contacts')">Contacts <span id="nav-contacts-cnt" class="nav-count">0</span></button>
           <button id="nav-data" onclick="goTab('data')">Data Sheet</button>
           <button id="nav-setup" onclick="goTab('setup')">Setup</button>
           <button id="nav-activity" onclick="goTab('activity')">Activity</button>
         </nav>
       </div>
-    </header>
+    </div>
+  </header>
 
+  <div class="shell">
     <!-- TAB 1: LEADS -->
     <section id="tab-leads">
-      <div class="toolbar">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">LinkedIn Post Leads</h2>
+          <p class="section-sub">Manage your LinkedIn post search phrases, review AI-scored posts, and edit replies before sending.</p>
+        </div>
         <div class="row">
           <button class="btn" onclick="findNewLeads()">Find New Leads Now</button>
           <button id="btn-safe-mode" class="btn sec" onclick="toggleSafeMode()">Sending: OFF (Safe Mode)</button>
+          <button class="btn sec sm" onclick="refreshState()">Refresh</button>
         </div>
-        <button class="btn sec sm" onclick="refreshState()">Refresh</button>
       </div>
 
       <div class="stats">
@@ -1396,10 +1661,38 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="stat"><div id="st-sent" class="stat-num">0</div><div class="stat-lbl">Replies Sent</div></div>
       </div>
 
-      <div class="filters">
-        <button id="f-ready" class="chip active" onclick="setFilter('ready')">Ready to Message</button>
-        <button id="f-all" class="chip" onclick="setFilter('all')">All Checked Posts</button>
-        <button id="f-sent" class="chip" onclick="setFilter('sent')">Sent</button>
+      <div class="card">
+        <div class="card-header" style="margin-bottom:10px;">
+          <div>
+            <h2>What to Search For on LinkedIn</h2>
+            <p class="hint" style="margin-bottom:0;">Active keywords &amp; phrases used to discover hiring posts on LinkedIn.</p>
+          </div>
+          <button id="btn-bulk-searches" type="button" class="btn sec sm" onclick="toggleBulkSearches()">Bulk Edit</button>
+        </div>
+
+        <div id="search-structured-box">
+          <div id="search-chips" class="query-chips"></div>
+          <div class="query-add-row">
+            <input id="search-add-input" type="text" placeholder='Add a search phrase (e.g. hiring sales executive, looking for staffing partner)' onkeydown="if(event.key==='Enter'){event.preventDefault();addSearchQuery();}" />
+            <button type="button" class="btn sec sm" onclick="addSearchQuery()">Add Phrase</button>
+          </div>
+        </div>
+
+        <div id="search-bulk-box" class="hidden">
+          <p class="hint" style="margin-bottom:8px;">Enter one LinkedIn search phrase per line, then click Save Search Phrases.</p>
+          <textarea id="searches-input" style="min-height: 110px; margin-bottom: 10px;" placeholder="hiring voice process&#10;looking for staffing vendor"></textarea>
+          <div class="row">
+            <button type="button" class="btn sm" onclick="saveSearches()">Save Search Phrases</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="toolbar" style="margin-bottom: 12px;">
+        <div class="filters">
+          <button id="f-ready" class="chip active" onclick="setFilter('ready')">Ready to Message</button>
+          <button id="f-all" class="chip" onclick="setFilter('all')">All Checked Posts</button>
+          <button id="f-sent" class="chip" onclick="setFilter('sent')">Sent</button>
+        </div>
       </div>
 
       <div id="leads-list"></div>
@@ -1407,24 +1700,38 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     <!-- TAB 2: CONTACTS (Apollo/ZoomInfo-style B2B Lead Finder) -->
     <section id="tab-contacts" class="hidden">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Decision-Maker Contacts</h2>
+          <p class="section-sub">Discover verified B2B hiring managers and contact details using PipelineLabs.</p>
+        </div>
+      </div>
+
       <div class="card">
-        <h2>Find Decision Makers &amp; Emails</h2>
-        <p class="hint">Search hiring managers by role, industry, and country using PipelineLabs.</p>
+        <div class="card-header">
+          <div>
+            <h2>Find Decision Makers &amp; Emails</h2>
+            <p class="hint" style="margin-bottom:0;">Filter by role, industry, and country. Results are saved automatically.</p>
+          </div>
+          <span class="status-pill status-neutral">~$0.001 / contact</span>
+        </div>
         <div class="grid-2">
           <div><label>Job Titles (comma-separated)</label><input id="ct-titles" placeholder="e.g. VP Engineering, CTO, Head of Talent" /></div>
-          <div><label>Industries (comma-separated)</label><input id="ct-industries" placeholder="e.g. Computer Software, Financial Services, FinTech" /></div>
+          <div><label>Industries (comma-separated)</label><input id="ct-industries" placeholder="e.g. Computer Software, Financial Services" /></div>
           <div><label>Countries (comma-separated)</label><input id="ct-countries" placeholder="e.g. United States, India" /></div>
           <div><label>Max Contacts (1&ndash;50)</label><input id="ct-limit" type="number" min="1" max="50" value="10" /></div>
         </div>
         <div class="row">
           <button class="btn" onclick="findContacts()">Find Contacts Now</button>
-          <span class="hint" style="margin:0;">Estimated cost: ~$0.001 per contact returned.</span>
         </div>
       </div>
 
       <div class="card">
-        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
-          <h2 style="margin:0;">Saved Contacts (<span id="ct-count">0</span>)</h2>
+        <div class="card-header">
+          <div>
+            <h2>Saved Contacts (<span id="ct-count">0</span>)</h2>
+            <p class="hint" style="margin-bottom:0;">Latest enriched contacts and company records.</p>
+          </div>
           <div class="row">
             <button class="btn sec sm" onclick="downloadExport('csv', 'contacts')">CSV</button>
             <button class="btn sec sm" onclick="downloadExport('xlsx', 'contacts')">Excel</button>
@@ -1439,18 +1746,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     <!-- TAB 3: DATA SHEET (Built-in Spreadsheet & Multi-Format Export) -->
     <section id="tab-data" class="hidden">
-      <div class="card">
-        <div class="toolbar" style="margin-bottom: 12px;">
-          <div>
-            <h2>Structured Data Sheet</h2>
-            <p class="hint" style="margin-bottom:0;">Real extracted fields only (no mock values). Empty cells indicate LinkedIn/Apify did not provide that field.</p>
-          </div>
-          <div class="row">
-            <button id="ds-btn-contacts" class="chip active" onclick="setDataView('contacts')">Contacts Data (<span id="ds-ct-count">0</span>)</button>
-            <button id="ds-btn-leads" class="chip" onclick="setDataView('leads')">Leads &amp; Posts Data (<span id="ds-ld-count">0</span>)</button>
-          </div>
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Structured Data Sheet</h2>
+          <p class="section-sub">Real extracted fields only (empty cells indicate LinkedIn/Apify did not return that field).</p>
         </div>
+        <div class="row">
+          <button id="ds-btn-contacts" class="chip active" onclick="setDataView('contacts')">Contacts Data (<span id="ds-ct-count">0</span>)</button>
+          <button id="ds-btn-leads" class="chip" onclick="setDataView('leads')">Leads &amp; Posts Data (<span id="ds-ld-count">0</span>)</button>
+        </div>
+      </div>
 
+      <div class="card">
         <div class="toolbar" style="margin-bottom: 12px; gap: 10px;">
           <div class="row" style="flex: 1; min-width: 240px;">
             <input id="ds-search" type="search" placeholder="Filter rows by name, role, company, email, location, skill..." oninput="renderDataSheet()" style="max-width: 320px;" />
@@ -1485,108 +1792,110 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- TAB 3: SETUP -->
+    <!-- TAB 4: SETUP -->
     <section id="tab-setup" class="hidden">
-      <div class="card">
-        <h2>1. Your LinkedIn Account</h2>
-        <p class="hint">Sign in once—your password is never stored, only your active session.</p>
-        <div class="row" style="margin-bottom: 12px;">
-          <span id="setup-li-status" class="status-pill status-neutral">Checking...</span>
-          <button class="btn sec sm" onclick="verifyLinkedIn()">Test Connection</button>
-          <button class="btn sm" onclick="toggleReconnect()">Connect / Switch Account</button>
-        </div>
-        <div id="reconnect-box" class="hidden" style="padding-top: 12px; border-top: 1px solid var(--border);">
-          <div id="pw-login-box">
-            <div class="grid-2">
-              <div>
-                <label>LinkedIn Email</label>
-                <input id="li-email" type="email" placeholder="you@company.com" />
-              </div>
-              <div>
-                <label>LinkedIn Password</label>
-                <input id="li-pass" type="password" placeholder="Your LinkedIn password" />
-              </div>
-            </div>
-            <div class="row" style="margin-bottom: 8px;">
-              <button class="btn sm" onclick="loginWithPassword()">Sign In to LinkedIn</button>
-              <button class="btn sec sm" onclick="toggleCookieMode()">Use cookie instead</button>
-              <button class="btn sec sm" onclick="resetSafetyLock()">Reset Safety Pause</button>
-            </div>
-          </div>
-
-          <div id="pin-box" class="hidden" style="margin-top: 10px; padding: 10px; background: var(--soft); border-radius: 8px;">
-            <label>Enter the verification code LinkedIn sent to your email or phone</label>
-            <div class="row">
-              <input id="li-code" type="text" placeholder="6-digit code" style="max-width: 180px;" />
-              <button class="btn sm" onclick="submitLoginCode()">Verify Code</button>
-            </div>
-          </div>
-
-          <div id="cookie-login-box" class="hidden" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
-            <div class="grid-2">
-              <div>
-                <label>Account Label</label>
-                <input id="li-identity" type="text" value="bd-bot-1" />
-              </div>
-              <div>
-                <label>LinkedIn Cookie (<code>li_at</code>)</label>
-                <input id="li-at-input" type="password" placeholder="Paste li_at cookie value" />
-              </div>
-            </div>
-            <button class="btn sm" onclick="saveLinkedIn()">Save Cookie</button>
-          </div>
-        </div>
-        <div id="verify-msg" class="hint" style="margin: 8px 0 0;"></div>
-        <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
-          <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer;">
-            <input id="opt-send-connect" type="checkbox" style="width:auto;" onchange="toggleConnectMode()" />
-            <span>Send LinkedIn connection requests during outreach (keep unchecked for comments only)</span>
-          </label>
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Workspace Setup</h2>
+          <p class="section-sub">Connect your LinkedIn account, configure outreach safety, and add past placement proof points. Search queries live in the Leads tab.</p>
         </div>
       </div>
 
-      <div class="card">
-        <h2>2. Past Clients You Have Placed</h2>
-        <p class="hint">The assistant uses these examples to write credible replies tailored to your experience.</p>
-        <div class="grid-2">
-          <div><label>Industry</label><input id="cl-industry" placeholder="e.g. FinTech" /></div>
-          <div><label>Role Placed</label><input id="cl-role" placeholder="e.g. Senior Python Developer" /></div>
-          <div><label>Client Name</label><input id="cl-name" placeholder="Client or label" /></div>
-          <div><label>Key Skills</label><input id="cl-skills" placeholder="Python, FastAPI, AWS" /></div>
-        </div>
-        <div class="row" style="margin-bottom: 14px;">
-          <label style="display:flex; align-items:center; gap:6px; margin:0; cursor:pointer;">
-            <input id="cl-anon" type="checkbox" checked style="width:auto;" /> Keep client name private ("a similar client")
-          </label>
-          <button class="btn sm" onclick="addClient()">Add Example</button>
-        </div>
-        <div style="overflow-x:auto;">
-          <table>
-            <thead><tr><th>Industry</th><th>Role</th><th>Client</th><th>Skills</th><th>Privacy</th><th></th></tr></thead>
-            <tbody id="clients-tbody"></tbody>
-          </table>
-        </div>
-      </div>
+      <div class="setup-grid">
+        <div class="card">
+          <h2>1. LinkedIn Account &amp; Outreach Safety</h2>
+          <p class="hint">Sign in once &mdash; your password is never stored, only your active session cookies.</p>
+          <div class="row" style="margin-bottom: 12px;">
+            <span id="setup-li-status" class="status-pill status-neutral">Checking...</span>
+            <button class="btn sec sm" onclick="verifyLinkedIn()">Test Connection</button>
+            <button class="btn sm" onclick="toggleReconnect()">Connect / Switch Account</button>
+          </div>
+          <div id="reconnect-box" class="hidden" style="padding-top: 12px; border-top: 1px solid var(--border);">
+            <div id="pw-login-box">
+              <div class="grid-2">
+                <div>
+                  <label>LinkedIn Email</label>
+                  <input id="li-email" type="email" placeholder="you@company.com" />
+                </div>
+                <div>
+                  <label>LinkedIn Password</label>
+                  <input id="li-pass" type="password" placeholder="Your LinkedIn password" />
+                </div>
+              </div>
+              <div class="row" style="margin-bottom: 8px;">
+                <button class="btn sm" onclick="loginWithPassword()">Sign In to LinkedIn</button>
+                <button class="btn sec sm" onclick="toggleCookieMode()">Use cookie instead</button>
+                <button class="btn sec sm" onclick="resetSafetyLock()">Reset Safety Pause</button>
+              </div>
+            </div>
 
-      <div class="card">
-        <h2>3. What to Search For on LinkedIn</h2>
-        <p class="hint">Enter one search phrase per line (for example: "looking for staffing agency").</p>
-        <textarea id="searches-input" style="min-height: 120px; margin-bottom: 10px;"></textarea>
-        <button class="btn sm" onclick="saveSearches()">Save Search Phrases</button>
+            <div id="pin-box" class="hidden" style="margin-top: 10px; padding: 12px; background: var(--soft); border-radius: 8px; border: 1px solid var(--border);">
+              <label>Enter the verification code LinkedIn sent to your email or phone</label>
+              <div class="row">
+                <input id="li-code" type="text" placeholder="6-digit code" style="max-width: 180px;" />
+                <button class="btn sm" onclick="submitLoginCode()">Verify Code</button>
+              </div>
+            </div>
+
+            <div id="cookie-login-box" class="hidden" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+              <div class="grid-2">
+                <div>
+                  <label>Account Label</label>
+                  <input id="li-identity" type="text" value="bd-bot-1" />
+                </div>
+                <div>
+                  <label>LinkedIn Cookie (<code>li_at</code>)</label>
+                  <input id="li-at-input" type="password" placeholder="Paste li_at cookie value" />
+                </div>
+              </div>
+              <button class="btn sm" onclick="saveLinkedIn()">Save Cookie</button>
+            </div>
+          </div>
+          <div id="verify-msg" class="hint" style="margin: 8px 0 0;"></div>
+          <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
+            <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer; font-weight: 500;">
+              <input id="opt-send-connect" type="checkbox" style="width:auto;" onchange="toggleConnectMode()" />
+              <span>Send LinkedIn connection requests during outreach (keep unchecked for comments only)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>2. Past Clients You Have Placed</h2>
+          <p class="hint">The AI uses these real placement examples to write credible replies tailored to your experience.</p>
+          <div class="grid-2">
+            <div><label>Industry</label><input id="cl-industry" placeholder="e.g. FinTech" /></div>
+            <div><label>Role Placed</label><input id="cl-role" placeholder="e.g. Senior Python Developer" /></div>
+            <div><label>Client Name</label><input id="cl-name" placeholder="Client or label" /></div>
+            <div><label>Key Skills</label><input id="cl-skills" placeholder="Python, FastAPI, AWS" /></div>
+          </div>
+          <div class="row" style="margin-bottom: 14px;">
+            <label style="display:flex; align-items:center; gap:6px; margin:0; cursor:pointer; font-weight: 500;">
+              <input id="cl-anon" type="checkbox" checked style="width:auto;" /> Keep client name private ("a similar client")
+            </label>
+            <button class="btn sm" onclick="addClient()">Add Example</button>
+          </div>
+          <div style="overflow-x:auto; border: 1px solid var(--border); border-radius: 9px;">
+            <table>
+              <thead><tr><th>Industry</th><th>Role</th><th>Client</th><th>Skills</th><th>Privacy</th><th></th></tr></thead>
+              <tbody id="clients-tbody"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </section>
 
-    <!-- TAB 3: ACTIVITY -->
+    <!-- TAB 5: ACTIVITY -->
     <section id="tab-activity" class="hidden">
-      <div class="card">
-        <div class="row" style="justify-content: space-between; margin-bottom: 8px;">
-          <div>
-            <h2>Recent Activity &amp; Alerts</h2>
-            <p class="hint" style="margin-bottom:0;">See messages sent, replies received, and system checks.</p>
-          </div>
-          <button class="btn sec sm" onclick="testTelegram()">Send Test Telegram Message</button>
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Activity &amp; Alerts</h2>
+          <p class="section-sub">Track LinkedIn outreach actions, replies received, and system health events.</p>
         </div>
-        <div id="activity-list" style="margin-top: 12px;"></div>
+        <button class="btn sec sm" onclick="testTelegram()">Send Test Telegram Message</button>
+      </div>
+      <div class="card" style="padding: 0; overflow: hidden;">
+        <div id="activity-list"></div>
       </div>
     </section>
   </div>
@@ -1598,6 +1907,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     let activeTab = 'leads';
     let leadFilter = 'ready';
     let dataView = 'contacts';
+    const draftEdits = {};
 
     function esc(v) {
       return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -1621,6 +1931,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function goTab(tab) {
       activeTab = tab;
       document.querySelector('.shell').classList.toggle('wide', tab === 'data');
+      document.getElementById('header-inner').classList.toggle('wide', tab === 'data');
       ['leads', 'contacts', 'data', 'setup', 'activity'].forEach(t => {
         document.getElementById('nav-' + t).className = (t === tab ? 'active' : '');
         document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
@@ -1633,7 +1944,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       ['ready', 'all', 'sent'].forEach(k => {
         document.getElementById('f-' + k).className = 'chip ' + (k === f ? 'active' : '');
       });
-      if (state) renderLeads(state.leads || []);
+      if (state) renderLeads(state.leads || [], true);
     }
 
     function toggleReconnect() {
@@ -1734,13 +2045,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if (connectBox) connectBox.checked = Boolean(s.flags.enable_linkedin_connect);
 
         const leads = s.leads || [];
-        document.getElementById('st-ready').textContent = leads.filter(l => l.status === 'qualified').length;
+        const readyCount = leads.filter(l => l.status === 'qualified').length;
+        document.getElementById('st-ready').textContent = readyCount;
         document.getElementById('st-total').textContent = leads.length;
         document.getElementById('st-sent').textContent = leads.filter(l => l.status === 'actioned').length;
+        document.getElementById('nav-leads-cnt').textContent = readyCount;
+        document.getElementById('nav-contacts-cnt').textContent = (s.prospects || []).length;
 
-        if (document.activeElement !== document.getElementById('searches-input')) {
-          document.getElementById('searches-input').value = (s.searches || []).join('\n');
+        const searchInput = document.getElementById('searches-input');
+        if (searchInput && document.activeElement !== searchInput) {
+          searchInput.value = (s.searches || []).join('\n');
         }
+        renderSearchChips(s.searches || []);
 
         renderLeads(leads);
         renderContacts(s.prospects || []);
@@ -1752,8 +2068,82 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    function renderLeads(leads) {
+    function renderSearchChips(queries) {
+      const box = document.getElementById('search-chips');
+      if (!box) return;
+      if (!queries.length) {
+        box.innerHTML = '<span class="hint" style="margin:0;">No search phrases configured yet. Add one below to find LinkedIn hiring posts.</span>';
+        return;
+      }
+      box.innerHTML = queries.map((q, idx) => `
+        <span class="query-pill">
+          <span>${esc(q)}</span>
+          <button type="button" title="Remove search phrase" onclick="removeSearchQuery(${idx})">&times;</button>
+        </span>
+      `).join('');
+    }
+
+    function toggleBulkSearches() {
+      const structBox = document.getElementById('search-structured-box');
+      const bulkBox = document.getElementById('search-bulk-box');
+      const btn = document.getElementById('btn-bulk-searches');
+      const showBulk = bulkBox.classList.contains('hidden');
+      bulkBox.classList.toggle('hidden', !showBulk);
+      structBox.classList.toggle('hidden', showBulk);
+      btn.textContent = showBulk ? 'Structured View' : 'Bulk Edit';
+    }
+
+    async function persistSearchQueries(queries, message) {
+      try {
+        await api('/api/searches', { method: 'PUT', body: JSON.stringify({ queries }) });
+        notify(message || 'Saved search phrases.');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function addSearchQuery() {
+      const input = document.getElementById('search-add-input');
+      const phrase = (input ? input.value : '').trim();
+      if (!phrase) {
+        notify('Enter a LinkedIn search phrase first.');
+        return;
+      }
+      const existing = (state && Array.isArray(state.searches)) ? [...state.searches] : [];
+      if (existing.includes(phrase)) {
+        notify('That search phrase is already added.');
+        return;
+      }
+      existing.push(phrase);
+      input.value = '';
+      await persistSearchQueries(existing, 'Added search phrase.');
+    }
+
+    async function removeSearchQuery(index) {
+      const existing = (state && Array.isArray(state.searches)) ? [...state.searches] : [];
+      existing.splice(index, 1);
+      await persistSearchQueries(existing, 'Removed search phrase.');
+    }
+
+    function onDraftInput(postId) {
+      const c = document.getElementById(`dc-${postId}`);
+      const d = document.getElementById(`dd-${postId}`);
+      const dmText = d ? d.value : '';
+      draftEdits[postId] = {
+        comment: c ? c.value : '',
+        dm: dmText,
+        dirty: true,
+      };
+      const stEl = document.getElementById(`ds-${postId}`);
+      if (stEl) stEl.textContent = 'Unsaved edits';
+      const cntEl = document.getElementById(`dm-len-${postId}`);
+      if (cntEl) cntEl.textContent = `${dmText.length}/400`;
+    }
+
+    function renderLeads(leads, force = false) {
       const box = document.getElementById('leads-list');
+      if (!force && box && document.activeElement && box.contains(document.activeElement)) {
+        return;
+      }
       let list = leads;
       if (leadFilter === 'ready') list = leads.filter(l => l.status === 'qualified');
       if (leadFilter === 'sent') list = leads.filter(l => l.status === 'actioned');
@@ -1768,7 +2158,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       box.innerHTML = list.map(l => {
         const shortText = (l.post_text || '').length > 260 ? l.post_text.slice(0, 260) + '...' : (l.post_text || '');
-        const hasDraft = Boolean(l.drafted_comment || l.drafted_dm);
+        const edit = draftEdits[l.id];
+        const commentVal = (edit && edit.dirty) ? edit.comment : (l.drafted_comment || '');
+        const dmVal = (edit && edit.dirty) ? edit.dm : (l.drafted_dm || '');
+        const showDraftBox = l.status === 'qualified' || Boolean(commentVal || dmVal);
         return `
           <div class="lead">
             <div class="lead-head">
@@ -1779,16 +2172,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               ${statusBadge(l.status, l.lead_score)}
             </div>
             <div class="lead-body">${esc(shortText)}</div>
-            ${hasDraft ? `
+            ${showDraftBox ? `
               <div class="draft-box">
-                ${l.matched_client_name ? `<div class="hint" style="margin-bottom:8px;">Matched experience: <strong>${esc(l.matched_client_name)}</strong></div>` : ''}
-                <div style="margin-bottom:8px;">
-                  <label>Suggested Comment</label>
-                  <textarea id="dc-${l.id}">${esc(l.drafted_comment || '')}</textarea>
+                ${l.matched_client_name ? `<div class="hint" style="margin-bottom:10px;">Matched experience: <strong>${esc(l.matched_client_name)}</strong></div>` : ''}
+                <div class="draft-grid">
+                  <div>
+                    <label for="dc-${l.id}">Suggested Comment (Editable)</label>
+                    <textarea id="dc-${l.id}" oninput="onDraftInput(${l.id})" placeholder="Write or edit the LinkedIn comment...">${esc(commentVal)}</textarea>
+                  </div>
+                  <div>
+                    <div class="row" style="justify-content:space-between;margin-bottom:5px;">
+                      <label for="dd-${l.id}" style="margin-bottom:0;">Suggested Direct Message (Editable)</label>
+                      <span id="dm-len-${l.id}" style="font-size:11px;color:var(--muted);">${dmVal.length}/400</span>
+                    </div>
+                    <textarea id="dd-${l.id}" maxlength="400" oninput="onDraftInput(${l.id})" placeholder="Write or edit the LinkedIn message / connection note...">${esc(dmVal)}</textarea>
+                  </div>
                 </div>
-                <div>
-                  <label>Suggested Direct Message</label>
-                  <textarea id="dd-${l.id}" style="min-height:56px;">${esc(l.drafted_dm || '')}</textarea>
+                <div class="row" style="justify-content:space-between;margin-top:10px;">
+                  <span id="ds-${l.id}" style="font-size:12px;color:var(--muted);">${edit && edit.dirty ? 'Unsaved edits' : ''}</span>
+                  <button type="button" class="btn sec sm" onclick="saveDraft(${l.id})">Save Draft</button>
                 </div>
               </div>
             ` : ''}
@@ -1828,17 +2230,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       logs.slice(0, 15).forEach(g => items.push({ time: g.created_at || '', type: g.level, text: g.message }));
 
       if (!items.length) {
-        box.innerHTML = '<div class="empty">No activity yet.</div>';
+        box.innerHTML = '<div class="empty" style="border:0;border-radius:0;">No activity yet.</div>';
         return;
       }
-      box.innerHTML = `<table><thead><tr><th>When</th><th>Event</th><th>Details</th></tr></thead><tbody>` +
+      function evtBadge(t) {
+        const up = String(t || '').toUpperCase();
+        if (up.includes('ERROR') || up.includes('CRITICAL')) return `<span class="status-pill status-err" style="padding:2px 8px;font-size:11px;">${esc(t)}</span>`;
+        if (up.includes('WARNING')) return `<span class="status-pill status-warn" style="padding:2px 8px;font-size:11px;">${esc(t)}</span>`;
+        if (up.includes('REPLY') || up.includes('OUTREACH')) return `<span class="status-pill status-ok" style="padding:2px 8px;font-size:11px;">${esc(t)}</span>`;
+        return `<span class="status-pill status-neutral" style="padding:2px 8px;font-size:11px;">${esc(t)}</span>`;
+      }
+      box.innerHTML = `<div style="overflow-x:auto;"><table><thead><tr><th>When</th><th>Event</th><th>Details</th></tr></thead><tbody>` +
         items.map(i => `
           <tr>
             <td style="white-space:nowrap; color:var(--muted);">${esc((i.time || '').slice(0,16).replace('T',' '))}</td>
-            <td><strong>${esc(i.type)}</strong></td>
+            <td>${evtBadge(i.type)}</td>
             <td>${esc(i.text)}</td>
           </tr>
-        `).join('') + '</tbody></table>';
+        `).join('') + '</tbody></table></div>';
     }
 
     async function findNewLeads() {
@@ -1946,14 +2355,45 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       } catch (e) { notify('Error: ' + e.message); }
     }
 
+    async function saveDraft(postId) {
+      const c = document.getElementById(`dc-${postId}`);
+      const d = document.getElementById(`dd-${postId}`);
+      const drafted_comment = c ? c.value : '';
+      const drafted_dm = d ? d.value : '';
+      try {
+        const res = await api(`/api/posts/${postId}/drafts`, {
+          method: 'PUT',
+          body: JSON.stringify({ drafted_comment, drafted_dm }),
+        });
+        draftEdits[postId] = {
+          comment: res.drafted_comment ?? drafted_comment,
+          dm: res.drafted_dm ?? drafted_dm,
+          dirty: false,
+        };
+        if (state && Array.isArray(state.leads)) {
+          const item = state.leads.find(x => x.id === postId);
+          if (item) {
+            item.drafted_comment = draftEdits[postId].comment;
+            item.drafted_dm = draftEdits[postId].dm;
+          }
+        }
+        const stEl = document.getElementById(`ds-${postId}`);
+        if (stEl) stEl.textContent = 'Saved';
+        notify('Comment & message draft saved.');
+      } catch (e) { notify('Error saving draft: ' + e.message); }
+    }
+
     async function sendReply(postId) {
       const c = document.getElementById(`dc-${postId}`);
       const d = document.getElementById(`dd-${postId}`);
+      const comment_override = c ? c.value : null;
+      const dm_override = d ? d.value : null;
       try {
         await api(`/api/posts/${postId}/outreach`, {
           method: 'POST',
-          body: JSON.stringify({ comment_override: c ? c.value : null, dm_override: d ? d.value : null }),
+          body: JSON.stringify({ comment_override, dm_override }),
         });
+        if (draftEdits[postId]) draftEdits[postId].dirty = false;
         notify(
           state && state.flags && state.flags.enable_linkedin_connect
             ? 'Queued! Posting comment now (takes ~15s, then waits 1–3 min before connecting). Check Activity tab for progress.'

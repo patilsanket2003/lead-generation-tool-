@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 from sqlalchemy import text
 
 from app.celery_app import celery_app
-from app.models import get_sync_session, is_feature_enabled, write_audit_log_sync
+from app.models import get_active_identity_name, get_sync_session, is_feature_enabled, write_audit_log_sync
 from app.services.llm_client import call_llm, load_prompt
 from app.services.stealth_browser import BlockDetected, StealthBrowser, WarmupIncomplete, check_warmup
 from app.services.telegram_client import send_html_alert, send_text_alert_sync
@@ -122,7 +122,7 @@ def _record_action(
 
 
 def _increment_account_health(identity_name: str, column: str) -> None:
-    if column not in {"comments_sent", "connects_sent", "dms_sent"}:
+    if column not in {"comments_sent", "connects_sent", "dms_sent", "posts_sent"}:
         raise ValueError(f"Invalid counter column: {column}")
     today = date.today()
     with get_sync_session() as session:
@@ -365,7 +365,7 @@ def execute_outreach(
         )
         return {"post_id": post_id, "status": "disabled"}
 
-    identity_name = os.getenv("STEALTH_IDENTITY_NAME", "default").strip() or "default"
+    identity_name = get_active_identity_name()
 
     with get_sync_session() as session:
         restricted = session.execute(
@@ -509,7 +509,7 @@ def poll_account_health() -> dict[str, Any]:
     if not is_feature_enabled("ENABLE_LINKEDIN_ACTIONS", default=False):
         return {"status": "disabled"}
 
-    identity_name = os.getenv("STEALTH_IDENTITY_NAME", "default").strip() or "default"
+    identity_name = get_active_identity_name()
     with get_sync_session() as session:
         row = session.execute(
             text(

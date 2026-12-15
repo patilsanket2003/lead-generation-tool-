@@ -8,6 +8,7 @@ import csv
 import hmac
 import json
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -19,9 +20,15 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from sqlalchemy import text
 
 from app.models import (
+    clear_connected_linkedin_profile,
+    ensure_post_studio_schema,
+    get_active_identity_name,
     get_async_engine,
     get_async_session,
+    get_connected_linkedin_profile,
     is_feature_enabled,
+    set_active_identity_name,
+    set_connected_linkedin_profile,
     set_feature_flag,
     write_audit_log_async,
 )
@@ -36,9 +43,18 @@ from app.models.schemas import (
     LinkedInPasswordLoginRequest,
     LinkedInVerifyCodeRequest,
     OutreachExecuteRequest,
+    PostApproveRequest,
+    PostDraftUpdateRequest,
+    PostPlanRequest,
+    RubricRuleDecisionRequest,
     SearchesUpdateRequest,
     TelegramUpdatePayload,
     TriggerResponse,
+    VoiceMemorySaveRequest,
+    WhatsAppIncomingPayload,
+    WhatsAppPairingRequest,
+    WhatsAppTestSendRequest,
+    WhatsAppWhitelistRequest,
 )
 from app.services.data_export import (
     CONTACTS_COLUMNS,
@@ -53,11 +69,33 @@ from app.services.data_export import (
     fetch_contacts_dataset,
     fetch_leads_dataset,
 )
+from app.services.post_studio import (
+    approve_post_draft,
+    decide_rubric_proposal,
+    get_memory_snapshot,
+    list_post_drafts,
+    plan_and_humanize_post,
+    save_voice_and_story,
+    select_post_hook,
+    update_post_draft,
+)
 from app.services.stealth_browser import BlockDetected, SESSIONS_COOKIE_DIR, StealthBrowser
+from app.services.telegram_bot import handle_telegram_update, telegram_polling_loop
 from app.services.telegram_client import send_text_alert
+from app.services.whatsapp_bot import (
+    get_allowed_whatsapp_phones,
+    handle_whatsapp_incoming,
+    normalize_wa_phone,
+    send_whatsapp_reply,
+    set_allowed_whatsapp_phones,
+    wa_proxy_get,
+    wa_proxy_post,
+    whatsapp_webhook_secret,
+)
 from app.tasks.actor import execute_outreach
 from app.tasks.analyser import analyse_post
 from app.tasks.enrichment import enrich_prospect, find_b2b_leads
+from app.tasks.publisher import publish_linkedin_post
 from app.tasks.watcher import SEARCHES_PATH, load_search_queries, watch_for_posts
 
 load_dotenv()
@@ -68,13 +106,29 @@ CSV_PATH = PROJECT_ROOT / "db" / "seed_clients.csv"
 RATE_LIMITS_PATH = PROJECT_ROOT / "config" / "rate_limits.yaml"
 LOGO_PATH = Path(__file__).resolve().parent / "static" / "zodiac-logo.webp"
 
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    ensure_post_studio_schema()
+    tg_task = asyncio.create_task(telegram_polling_loop())
+    try:
+        yield
+    finally:
+        tg_task.cancel()
+        try:
+            await tg_task
+        except asyncio.CancelledError:
+            pass
+
+
 app = FastAPI(
     title="BD Agent API",
-    version="0.2.0",
-    description="LinkedIn staffing BD orchestration API and live Command Center UI.",
+    version="0.3.0",
+    description="LinkedIn staffing BD orchestration, HR Post Studio, and live Command Center UI.",
+    lifespan=_lifespan,
 )
 
-_PUBLIC_PATHS = {"/health", "/live", "/webhook/apify", "/webhook/telegram"}
+_PUBLIC_PATHS = {"/health", "/live", "/webhook/apify", "/webhook/telegram", "/webhook/whatsapp"}
 
 
 @app.middleware("http")
@@ -263,7 +317,7 @@ async def get_state() -> dict[str, Any]:
         finally:
             await client.aclose()
 
-    identity_name = os.getenv("STEALTH_IDENTITY_NAME", "bd-bot-1").strip() or "bd-bot-1"
+    identity_name = get_active_identity_name()
     cookie_file = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
     cookie_count = 0
     has_li_at = False
@@ -283,7 +337,7 @@ async def get_state() -> dict[str, Any]:
     except Exception:
         queries = []
 
-    daily_caps = {"comment": 10, "connect": 10, "dm": 10}
+    daily_caps = {"comment": 10, "connect": 10, "dm": 10, "post": 2}
     if RATE_LIMITS_PATH.exists():
         rl_data = yaml.safe_load(RATE_LIMITS_PATH.read_text(encoding="utf-8")) or {}
         daily_caps = rl_data.get("daily_caps", daily_caps)
@@ -296,6 +350,7 @@ async def get_state() -> dict[str, Any]:
     replies: list[dict[str, Any]] = []
     account_health: list[dict[str, Any]] = []
     audit_log: list[dict[str, Any]] = []
+    post_drafts: list[dict[str, Any]] = []
 
     if db_connected:
         async with get_async_session() as session:
@@ -308,9 +363,13 @@ async def get_state() -> dict[str, Any]:
                 "replies",
                 "account_health",
                 "audit_log",
+                "post_drafts",
             ):
-                res = await session.execute(text(f"SELECT COUNT(*) FROM {tbl}"))
-                counts[tbl] = int(res.scalar_one())
+                try:
+                    res = await session.execute(text(f"SELECT COUNT(*) FROM {tbl}"))
+                    counts[tbl] = int(res.scalar_one())
+                except Exception:
+                    counts[tbl] = 0
 
             clients_res = await session.execute(
                 text(
@@ -432,7 +491,8 @@ async def get_state() -> dict[str, Any]:
 
             health_res = await session.execute(
                 text(
-                    "SELECT id, identity_name, date, comments_sent, connects_sent, dms_sent, restricted_at, warmup_day "
+                    "SELECT id, identity_name, date, comments_sent, connects_sent, dms_sent, "
+                    "COALESCE(posts_sent, 0) AS posts_sent, restricted_at, warmup_day "
                     "FROM account_health ORDER BY date DESC, id DESC LIMIT 14"
                 )
             )
@@ -458,6 +518,15 @@ async def get_state() -> dict[str, Any]:
                 }
                 for r in audit_res.mappings().all()
             ]
+        try:
+            post_drafts = await list_post_drafts(limit=25)
+        except Exception:
+            post_drafts = []
+
+    try:
+        post_memory = get_memory_snapshot()
+    except Exception:
+        post_memory = {"active_rules": [], "pending_proposals": [], "gold_posts": [], "voice_profile": "", "story_bank": ""}
 
     return {
         "health": {
@@ -468,6 +537,7 @@ async def get_state() -> dict[str, Any]:
             "enable_linkedin_scraping": is_feature_enabled("ENABLE_LINKEDIN_SCRAPING", False),
             "enable_linkedin_actions": is_feature_enabled("ENABLE_LINKEDIN_ACTIONS", False),
             "enable_linkedin_connect": is_feature_enabled("ENABLE_LINKEDIN_CONNECT", False),
+            "enable_linkedin_posting": is_feature_enabled("ENABLE_LINKEDIN_POSTING", False),
             "identity_name": identity_name,
             "proxy_configured": bool(os.getenv("PROXY_URL", "").strip()),
             "apify_configured": bool(os.getenv("APIFY_TOKEN", "").strip()),
@@ -478,9 +548,11 @@ async def get_state() -> dict[str, Any]:
                 os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
                 and os.getenv("TELEGRAM_CHAT_ID", "").strip()
             ),
+            "whatsapp_whitelist": get_allowed_whatsapp_phones(),
             "cookie_connected": cookie_count > 0 and has_li_at,
             "cookie_count": cookie_count,
             "has_li_at": has_li_at,
+            "linkedin_profile": get_connected_linkedin_profile(identity_name),
         },
         "counts": counts,
         "searches": queries,
@@ -498,6 +570,8 @@ async def get_state() -> dict[str, Any]:
         "replies": replies,
         "account_health": account_health,
         "audit_log": audit_log,
+        "post_drafts": post_drafts,
+        "post_memory": post_memory,
     }
 
 
@@ -665,20 +739,28 @@ async def update_gates(payload: GatesUpdateRequest) -> dict[str, Any]:
                 "ENABLE_LINKEDIN_CONNECT",
                 "true" if payload.enable_linkedin_connect else "false",
             )
+        if payload.enable_linkedin_posting is not None:
+            set_feature_flag("ENABLE_LINKEDIN_POSTING", payload.enable_linkedin_posting)
+            _upsert_env_key(
+                "ENABLE_LINKEDIN_POSTING",
+                "true" if payload.enable_linkedin_posting else "false",
+            )
 
         scraping = is_feature_enabled("ENABLE_LINKEDIN_SCRAPING", False)
         actions = is_feature_enabled("ENABLE_LINKEDIN_ACTIONS", False)
         connect = is_feature_enabled("ENABLE_LINKEDIN_CONNECT", False)
+        posting = is_feature_enabled("ENABLE_LINKEDIN_POSTING", False)
         await write_audit_log_async(
             "INFO",
             "api",
-            f"Updated feature gates: scraping={scraping}, actions={actions}, connect={connect}",
+            f"Updated feature gates: scraping={scraping}, actions={actions}, connect={connect}, posting={posting}",
         )
         return {
             "status": "ok",
             "enable_linkedin_scraping": scraping,
             "enable_linkedin_actions": actions,
             "enable_linkedin_connect": connect,
+            "enable_linkedin_posting": posting,
         }
     except Exception as exc:
         await write_audit_log_async("ERROR", "api", f"Gate update failed: {exc}")
@@ -689,7 +771,7 @@ async def update_gates(payload: GatesUpdateRequest) -> dict[str, Any]:
 async def connect_linkedin_session(payload: LinkedInConnectRequest) -> dict[str, Any]:
     """Save LinkedIn session cookies (.sessions/<identity>.cookies.json) from li_at or JSON export."""
     identity_name = (
-        (payload.identity_name or os.getenv("STEALTH_IDENTITY_NAME", "bd-bot-1")).strip()
+        (payload.identity_name or get_active_identity_name()).strip()
         or "bd-bot-1"
     )
     if not all(c.isalnum() or c in {"-", "_"} for c in identity_name):
@@ -729,7 +811,8 @@ async def connect_linkedin_session(payload: LinkedInConnectRequest) -> dict[str,
         cookie_path = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
         cookie_path.write_text(json.dumps(cookies, indent=2), encoding="utf-8")
 
-        os.environ["STEALTH_IDENTITY_NAME"] = identity_name
+        set_active_identity_name(identity_name)
+        clear_connected_linkedin_profile(identity_name)
         _upsert_env_key("STEALTH_IDENTITY_NAME", identity_name)
 
         await write_audit_log_async(
@@ -760,22 +843,105 @@ async def _close_pending_login() -> None:
             pass
 
 
+async def _extract_feed_profile(page: Any) -> dict[str, str]:
+    """Read logged-in LinkedIn profile name, headline, and /in/ URL from feed DOM."""
+    try:
+        info = await page.evaluate(
+            """() => {
+                const links = Array.from(document.querySelectorAll("a[href*='/in/']"));
+                const cardLink = links.find(a => {
+                    const txt = (a.innerText || "").trim();
+                    const href = a.getAttribute("href") || "";
+                    return href.includes("/in/") && txt.length >= 2 && txt.length <= 160;
+                });
+                let name = "";
+                let headline = "";
+                let profile_url = "";
+                if (cardLink) {
+                    const href = cardLink.getAttribute("href") || "";
+                    profile_url = href.startsWith("http") ? href.split("?")[0] : ("https://www.linkedin.com" + href.split("?")[0]);
+                    const lines = (cardLink.innerText || "").split("\\n").map(s => s.trim()).filter(Boolean);
+                    if (lines.length > 0) name = lines[0];
+                    if (lines.length > 1) headline = lines[1];
+                }
+                if (!name) {
+                    const m = (document.body?.innerText || "").match(/Newsletters\\s+Events|Achieve your career goals|Reactivate Premium/);
+                    const hName = document.querySelector(".feed-identity-module__actor-meta a, [data-view-name='identity-module'] a");
+                    if (hName) name = (hName.innerText || "").split("\\n")[0].trim();
+                }
+                return { name, headline, profile_url };
+            }"""
+        )
+        if isinstance(info, dict):
+            return {
+                "name": str(info.get("name") or "").strip(),
+                "headline": str(info.get("headline") or "").strip(),
+                "profile_url": str(info.get("profile_url") or "").strip(),
+            }
+    except Exception:
+        pass
+    return {"name": "", "headline": "", "profile_url": ""}
+
+
 async def _finalize_login_cookies(sb: StealthBrowser, identity_name: str) -> dict[str, Any]:
     SESSIONS_COOKIE_DIR.mkdir(parents=True, exist_ok=True)
     cookie_path = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
     await sb.browser.save_cookies_to_file(str(cookie_path))
-    os.environ["STEALTH_IDENTITY_NAME"] = identity_name
+    set_active_identity_name(identity_name)
     _upsert_env_key("STEALTH_IDENTITY_NAME", identity_name)
+    profile: dict[str, str] = {}
+    try:
+        if "/feed" not in (sb.browser.page.url or "").lower():
+            await sb.browser.page.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=20000)
+        await asyncio.sleep(1.5)
+        profile = await _extract_feed_profile(sb.browser.page)
+        if profile.get("name"):
+            set_connected_linkedin_profile(
+                identity_name,
+                name=profile["name"],
+                headline=profile.get("headline", ""),
+                profile_url=profile.get("profile_url", ""),
+            )
+    except Exception:
+        pass
     await write_audit_log_async(
         "INFO",
         "linkedin_login",
-        f"Interactive API sign-in succeeded for '{identity_name}'.",
+        f"Interactive API sign-in succeeded for '{identity_name}'" + (f" ({profile.get('name')})" if profile.get("name") else "") + ".",
     )
     await _close_pending_login()
     return {
         "status": "connected",
         "identity_name": identity_name,
-        "detail": "Signed into LinkedIn and saved your session!",
+        "profile": profile,
+        "detail": (
+            f"Signed into LinkedIn as {profile['name']}!"
+            if profile.get("name")
+            else "Signed into LinkedIn and saved your session!"
+        ),
+    }
+
+
+@app.post("/api/linkedin/disconnect")
+async def disconnect_linkedin_session() -> dict[str, Any]:
+    """Remove saved LinkedIn cookies for the active identity so user can sign into another account."""
+    await _close_pending_login()
+    identity_name = get_active_identity_name()
+    cookie_path = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
+    removed = False
+    if cookie_path.exists():
+        cookie_path.unlink()
+        removed = True
+    clear_connected_linkedin_profile(identity_name)
+    await write_audit_log_async(
+        "INFO",
+        "linkedin_login",
+        f"Disconnected LinkedIn session for identity '{identity_name}' (removed={removed}).",
+    )
+    return {
+        "status": "disconnected",
+        "identity_name": identity_name,
+        "removed": removed,
     }
 
 
@@ -783,7 +949,7 @@ async def _finalize_login_cookies(sb: StealthBrowser, identity_name: str) -> dic
 async def linkedin_password_login(payload: LinkedInPasswordLoginRequest) -> dict[str, Any]:
     """Sign into LinkedIn via StealthBrowser using email/password (credentials never saved)."""
     identity_name = (
-        (payload.identity_name or os.getenv("STEALTH_IDENTITY_NAME", "bd-bot-1")).strip()
+        (payload.identity_name or get_active_identity_name()).strip()
         or "bd-bot-1"
     )
     await _close_pending_login()
@@ -939,7 +1105,7 @@ async def linkedin_submit_code(payload: LinkedInVerifyCodeRequest) -> dict[str, 
 @app.post("/api/linkedin/verify")
 async def verify_linkedin_session() -> dict[str, Any]:
     """Verify the saved LinkedIn session live by navigating to linkedin.com/feed/ in StealthBrowser."""
-    identity_name = os.getenv("STEALTH_IDENTITY_NAME", "bd-bot-1").strip() or "bd-bot-1"
+    identity_name = get_active_identity_name()
     cookie_path = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
     if not cookie_path.exists():
         return {
@@ -955,6 +1121,17 @@ async def verify_linkedin_session() -> dict[str, Any]:
             landed_url = str(getattr(sb.browser.page, "url", "") or "")
             title = str(await sb.browser.page.title())
             authenticated = "/feed" in landed_url.lower() and "login" not in landed_url.lower()
+            profile: dict[str, str] = {}
+            if authenticated:
+                await asyncio.sleep(1.2)
+                profile = await _extract_feed_profile(sb.browser.page)
+                if profile.get("name"):
+                    set_connected_linkedin_profile(
+                        identity_name,
+                        name=profile["name"],
+                        headline=profile.get("headline", ""),
+                        profile_url=profile.get("profile_url", ""),
+                    )
             await write_audit_log_async(
                 "INFO" if authenticated else "WARNING",
                 "linkedin_verify",
@@ -963,12 +1140,17 @@ async def verify_linkedin_session() -> dict[str, Any]:
             return {
                 "connected": authenticated,
                 "identity_name": identity_name,
+                "profile": profile,
                 "landed_url": landed_url,
                 "title": title,
                 "detail": (
-                    "Authenticated on LinkedIn feed."
-                    if authenticated
-                    else "Redirected away from feed (cookie expired or login required)."
+                    f"Authenticated on LinkedIn as {profile['name']}."
+                    if authenticated and profile.get("name")
+                    else (
+                        "Authenticated on LinkedIn feed."
+                        if authenticated
+                        else "Redirected away from feed (cookie expired or login required)."
+                    )
                 ),
             }
     except BlockDetected as exc:
@@ -989,7 +1171,7 @@ async def verify_linkedin_session() -> dict[str, Any]:
 @app.post("/api/linkedin/reset-breaker")
 async def reset_circuit_breaker() -> dict[str, Any]:
     """Clear restricted_at on account_health after human verification."""
-    identity_name = os.getenv("STEALTH_IDENTITY_NAME", "bd-bot-1").strip() or "bd-bot-1"
+    identity_name = get_active_identity_name()
     try:
         async with get_async_session() as session:
             await session.execute(
@@ -1147,7 +1329,7 @@ async def trigger_post_outreach(
             status_code=400,
             detail="Sending is OFF (Safe Mode). Turn Sending ON first.",
         )
-    identity_name = os.getenv("STEALTH_IDENTITY_NAME", "bd-bot-1").strip() or "bd-bot-1"
+    identity_name = get_active_identity_name()
     cookie_path = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
     if not cookie_path.exists():
         raise HTTPException(
@@ -1194,21 +1376,166 @@ async def webhook_apify(payload: ApifyWebhookPayload) -> TriggerResponse:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@app.post("/api/social-posts/plan")
+async def api_plan_social_post(payload: PostPlanRequest) -> dict[str, Any]:
+    """Generate hooks + HR LinkedIn draft, run Humanizer V3 & QA gate, and store for approval."""
+    try:
+        draft = await plan_and_humanize_post(
+            prompt=payload.prompt,
+            pillar=payload.pillar,
+            goal=payload.goal,
+            target_chars=payload.target_chars,
+            source_channel=payload.source_channel,
+        )
+        return {"status": "ok", "draft": draft}
+    except Exception as exc:
+        await write_audit_log_async("ERROR", "post_studio", f"Post plan failed: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/social-posts/{draft_id}/select-hook")
+async def api_select_social_hook(draft_id: int, hook_index: int = Query(..., ge=0)) -> dict[str, Any]:
+    """Switch the opening hook on a draft and log choice into Harness Memory."""
+    try:
+        draft = await select_post_hook(draft_id, hook_index)
+        return {"status": "ok", "draft": draft}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.put("/api/social-posts/{draft_id}")
+async def api_update_social_post(draft_id: int, payload: PostDraftUpdateRequest) -> dict[str, Any]:
+    """Save edited post caption and re-run QA checks."""
+    try:
+        draft = await update_post_draft(draft_id, payload.draft_text)
+        return {"status": "ok", "draft": draft}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/social-posts/{draft_id}/approve")
+async def api_approve_social_post(draft_id: int, payload: Optional[PostApproveRequest] = None) -> dict[str, Any]:
+    """Require explicit human approval, update Harness Memory, and enqueue humanoid publish if enabled."""
+    try:
+        override = payload.approved_text if payload else None
+        publish_now = payload.publish_now if payload else True
+        draft = await approve_post_draft(draft_id, approved_text=override)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    task_id = None
+    if publish_now and is_feature_enabled("ENABLE_LINKEDIN_POSTING", default=False):
+        identity_name = get_active_identity_name()
+        if not (SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json").exists():
+            raise HTTPException(
+                status_code=400,
+                detail="LinkedIn session cookies missing. Connect your LinkedIn account under Setup first.",
+            )
+        task = publish_linkedin_post.delay(draft_id)
+        task_id = str(task.id)
+
+    return {
+        "status": "approved",
+        "task_id": task_id,
+        "posting_enabled": is_feature_enabled("ENABLE_LINKEDIN_POSTING", default=False),
+        "draft": draft,
+    }
+
+
+@app.post("/api/social-posts/{draft_id}/cancel")
+async def api_cancel_social_post(draft_id: int) -> dict[str, str]:
+    async with get_async_session() as session:
+        await session.execute(
+            text("UPDATE post_drafts SET status = 'cancelled', updated_at = NOW() WHERE id = :id"),
+            {"id": draft_id},
+        )
+    return {"status": "cancelled"}
+
+
+@app.get("/api/social-posts/memory")
+async def api_get_social_memory() -> dict[str, Any]:
+    return get_memory_snapshot()
+
+
+@app.put("/api/social-posts/memory")
+async def api_save_social_memory(payload: VoiceMemorySaveRequest) -> dict[str, Any]:
+    return save_voice_and_story(voice_profile=payload.voice_profile, story_bank=payload.story_bank)
+
+
+@app.post("/api/social-posts/memory/rule")
+async def api_decide_rubric_rule(payload: RubricRuleDecisionRequest) -> dict[str, Any]:
+    try:
+        return decide_rubric_proposal(payload.proposal_id, payload.approve)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/whatsapp/status")
+async def api_whatsapp_status() -> dict[str, Any]:
+    st = await wa_proxy_get("/status")
+    st["whitelist"] = get_allowed_whatsapp_phones()
+    return st
+
+
+@app.get("/api/whatsapp/qr")
+async def api_whatsapp_qr() -> dict[str, Any]:
+    return await wa_proxy_get("/qr")
+
+
+@app.post("/api/whatsapp/pairing-code")
+async def api_whatsapp_pairing_code(payload: WhatsAppPairingRequest) -> dict[str, Any]:
+    try:
+        return await wa_proxy_post("/pairing-code", {"phone": normalize_wa_phone(payload.phone)})
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/whatsapp/reset")
+async def api_whatsapp_reset() -> dict[str, Any]:
+    try:
+        return await wa_proxy_post("/reset", {})
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.put("/api/whatsapp/whitelist")
+async def api_whatsapp_whitelist(payload: WhatsAppWhitelistRequest) -> dict[str, Any]:
+    phones = set_allowed_whatsapp_phones(payload.phones)
+    _upsert_env_key("ALLOWED_WHATSAPP_PHONES", ",".join(phones))
+    await write_audit_log_async("INFO", "whatsapp_bot", f"Updated WhatsApp whitelist ({len(phones)} numbers)")
+    return {"status": "ok", "whitelist": phones}
+
+
+@app.post("/api/whatsapp/test-send")
+async def api_whatsapp_test_send(payload: WhatsAppTestSendRequest) -> dict[str, Any]:
+    norm = normalize_wa_phone(payload.phone)
+    ok = await send_whatsapp_reply(payload.message, phone=norm)
+    if not ok:
+        raise HTTPException(status_code=502, detail="WhatsApp Bot is not connected yet.")
+    return {"status": "sent", "phone": norm}
+
+
+@app.post("/webhook/whatsapp")
+async def webhook_whatsapp(request: Request, payload: WhatsAppIncomingPayload) -> dict[str, Any]:
+    """Receive incoming WhatsApp messages forwarded from internal Baileys container."""
+    supplied = request.headers.get("X-WhatsApp-Secret", "")
+    expected = whatsapp_webhook_secret()
+    if not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized WhatsApp webhook")
+    return await handle_whatsapp_incoming(payload.model_dump())
+
+
 @app.post("/webhook/telegram", response_model=TriggerResponse)
 async def webhook_telegram(payload: TelegramUpdatePayload) -> TriggerResponse:
-    """Receive Telegram bot webhook updates for future approval callbacks."""
+    """Receive Telegram bot webhook updates and route authorized commands."""
     try:
-        meta: dict[str, Any] = {"update_id": payload.update_id}
-        if payload.callback_query:
-            meta["callback_data"] = payload.callback_query.get("data")
-        if payload.message:
-            meta["text"] = payload.message.get("text")
-        await write_audit_log_async(
-            "INFO",
-            "telegram_webhook",
-            f"Received Telegram update_id={payload.update_id}",
-            meta=meta,
-        )
+        await handle_telegram_update(payload.model_dump())
         return TriggerResponse(status="received", detail=f"update_id={payload.update_id}")
     except Exception as exc:
         await write_audit_log_async("ERROR", "api", f"Telegram webhook error: {exc}")
@@ -1331,9 +1658,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LinkedIn Lead Assistant</title>
   <link rel="icon" type="image/webp" href="/static/zodiac-logo.webp" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('bd_theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        if (saved === 'dark' || (!saved && prefersDark)) {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (_) {}
+    })();
+  </script>
   <style>
     :root {
       --bg: #f1f5f9;
+      --bg-gradient: radial-gradient(circle at 50% 44%, #ffffff 0%, #f1f5f9 62%, #e6edf7 100%);
       --card: rgba(255, 255, 255, 0.36);
       --soft: rgba(255, 255, 255, 0.24);
       --soft-hover: rgba(255, 255, 255, 0.46);
@@ -1348,6 +1687,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       --primary: #2563eb;
       --primary-hover: #1d4ed8;
       --primary-soft: rgba(239, 246, 255, 0.72);
+      --pill-query-color: #1e40af;
+      --pill-query-border: #bfdbfe;
+      --pill-query-btn-bg: rgba(37, 99, 235, 0.12);
+      --pill-query-btn-hover: rgba(37, 99, 235, 0.25);
       --ok-bg: rgba(236, 253, 245, 0.78);
       --ok-text: #047857;
       --ok-border: rgba(167, 243, 208, 0.85);
@@ -1359,18 +1702,110 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       --err-border: rgba(254, 202, 202, 0.85);
       --shadow-sm: 0 2px 10px rgba(15, 23, 42, 0.04);
       --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.07);
+      --header-bg: rgba(255, 255, 255, 0.50);
+      --header-border: rgba(255, 255, 255, 0.72);
+      --header-shadow: 0 1px 12px rgba(15, 23, 42, 0.05);
+      --brand-mark-bg: rgba(255, 255, 255, 0.9);
+      --nav-bg: rgba(241, 245, 249, 0.55);
+      --nav-border: rgba(255, 255, 255, 0.75);
+      --nav-hover: rgba(255, 255, 255, 0.38);
+      --nav-active-bg: rgba(255, 255, 255, 0.78);
+      --nav-active-shadow: 0 1px 4px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      --btn-sec-bg: rgba(255, 255, 255, 0.48);
+      --btn-sec-hover: rgba(255, 255, 255, 0.76);
+      --chip-bg: rgba(255, 255, 255, 0.45);
+      --chip-hover: rgba(255, 255, 255, 0.72);
+      --chip-active-bg: #0f172a;
+      --chip-active-color: #ffffff;
+      --subbox-bg: rgba(255, 255, 255, 0.22);
+      --subbox-border: rgba(255, 255, 255, 0.62);
+      --input-bg: rgba(255, 255, 255, 0.42);
+      --input-border: rgba(148, 163, 184, 0.45);
+      --input-focus-bg: rgba(255, 255, 255, 0.78);
+      --th-bg: rgba(255, 255, 255, 0.44);
+      --tr-hover: rgba(255, 255, 255, 0.42);
+      --sheet-wrap-bg: rgba(255, 255, 255, 0.34);
+      --sheet-th-bg: rgba(255, 255, 255, 0.72);
+      --sheet-num-bg: rgba(255, 255, 255, 0.68);
+      --sheet-num-hover: rgba(255, 255, 255, 0.74);
+      --empty-dash: #cbd5e1;
+      --watermark-opacity: 0.30;
+      --watermark-filter: saturate(1.12) brightness(1.08);
+    }
+    html.dark {
+      --bg: #000000;
+      --bg-gradient: radial-gradient(circle at 50% 35%, #0c0c0f 0%, #000000 70%, #000000 100%);
+      --card: rgba(15, 15, 19, 0.78);
+      --soft: rgba(24, 24, 29, 0.72);
+      --soft-hover: rgba(39, 39, 46, 0.85);
+      --border: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.20);
+      --glass-border: rgba(255, 255, 255, 0.10);
+      --glass-shadow: 0 10px 30px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+      --text: #f4f4f5;
+      --text-secondary: #e4e4e7;
+      --muted: #a1a1aa;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --primary-soft: rgba(59, 130, 246, 0.16);
+      --pill-query-color: #93c5fd;
+      --pill-query-border: rgba(59, 130, 246, 0.35);
+      --pill-query-btn-bg: rgba(59, 130, 246, 0.22);
+      --pill-query-btn-hover: rgba(59, 130, 246, 0.38);
+      --ok-bg: rgba(16, 185, 129, 0.14);
+      --ok-text: #34d399;
+      --ok-border: rgba(16, 185, 129, 0.32);
+      --warn-bg: rgba(245, 158, 11, 0.14);
+      --warn-text: #fbbf24;
+      --warn-border: rgba(245, 158, 11, 0.32);
+      --err-bg: rgba(239, 68, 68, 0.14);
+      --err-text: #f87171;
+      --err-border: rgba(239, 68, 68, 0.32);
+      --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.45);
+      --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.65);
+      --header-bg: rgba(8, 8, 10, 0.82);
+      --header-border: rgba(255, 255, 255, 0.09);
+      --header-shadow: 0 1px 16px rgba(0, 0, 0, 0.7);
+      --brand-mark-bg: rgba(24, 24, 27, 0.95);
+      --nav-bg: rgba(18, 18, 22, 0.85);
+      --nav-border: rgba(255, 255, 255, 0.09);
+      --nav-hover: rgba(255, 255, 255, 0.07);
+      --nav-active-bg: rgba(39, 39, 46, 0.95);
+      --nav-active-shadow: 0 1px 4px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      --btn-sec-bg: rgba(24, 24, 28, 0.85);
+      --btn-sec-hover: rgba(39, 39, 46, 0.95);
+      --chip-bg: rgba(20, 20, 24, 0.85);
+      --chip-hover: rgba(39, 39, 46, 0.95);
+      --chip-active-bg: #f4f4f5;
+      --chip-active-color: #09090b;
+      --subbox-bg: rgba(9, 9, 11, 0.65);
+      --subbox-border: rgba(255, 255, 255, 0.09);
+      --input-bg: rgba(9, 9, 11, 0.85);
+      --input-border: rgba(255, 255, 255, 0.14);
+      --input-focus-bg: rgba(15, 15, 19, 0.98);
+      --th-bg: rgba(18, 18, 22, 0.92);
+      --tr-hover: rgba(255, 255, 255, 0.04);
+      --sheet-wrap-bg: rgba(10, 10, 12, 0.86);
+      --sheet-th-bg: rgba(18, 18, 22, 0.96);
+      --sheet-num-bg: rgba(16, 16, 20, 0.96);
+      --sheet-num-hover: rgba(32, 32, 38, 0.98);
+      --empty-dash: #52525b;
+      --watermark-opacity: 0.14;
+      --watermark-filter: saturate(1.05) brightness(0.95);
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
-      background: radial-gradient(circle at 50% 44%, #ffffff 0%, #f1f5f9 62%, #e6edf7 100%);
+      background: var(--bg-gradient);
+      background-color: var(--bg);
       background-attachment: fixed;
       color: var(--text);
       font-size: 14px;
       line-height: 1.5;
       min-height: 100vh;
       -webkit-font-smoothing: antialiased;
+      transition: background-color 0.2s ease, color 0.2s ease;
     }
     .bg-watermark {
       position: fixed;
@@ -1387,17 +1822,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       width: min(540px, 70vw);
       max-height: 70vh;
       object-fit: contain;
-      opacity: 0.30;
-      filter: saturate(1.12) brightness(1.08);
-      transition: opacity 0.25s ease;
+      opacity: var(--watermark-opacity);
+      filter: var(--watermark-filter);
+      transition: opacity 0.25s ease, filter 0.25s ease;
     }
     .app-header {
       position: sticky; top: 0; z-index: 40;
-      background: rgba(255, 255, 255, 0.50);
+      background: var(--header-bg);
       backdrop-filter: blur(12px) saturate(175%);
       -webkit-backdrop-filter: blur(12px) saturate(175%);
-      border-bottom: 1px solid rgba(255, 255, 255, 0.72);
-      box-shadow: 0 1px 12px rgba(15, 23, 42, 0.05);
+      border-bottom: 1px solid var(--header-border);
+      box-shadow: var(--header-shadow);
     }
     .header-inner {
       max-width: 1200px; margin: 0 auto; padding: 12px 20px;
@@ -1415,7 +1850,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .brand { display: flex; align-items: center; gap: 11px; }
     .brand-mark {
       width: 38px; height: 38px; border-radius: 9px;
-      background: rgba(255, 255, 255, 0.9);
+      background: var(--brand-mark-bg);
       border: 1px solid var(--border);
       padding: 3px;
       display: inline-flex; align-items: center; justify-content: center;
@@ -1428,8 +1863,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .brand p { margin: 1px 0 0; font-size: 12px; color: var(--muted); }
     .nav {
       display: flex; flex-wrap: wrap; gap: 4px;
-      background: rgba(241, 245, 249, 0.55); padding: 4px; border-radius: 11px;
-      border: 1px solid rgba(255, 255, 255, 0.75);
+      background: var(--nav-bg); padding: 4px; border-radius: 11px;
+      border: 1px solid var(--nav-border);
       box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.04);
     }
     .nav button {
@@ -1437,16 +1872,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer;
       display: inline-flex; align-items: center; gap: 6px; transition: all 0.14s ease;
     }
-    .nav button:hover { color: var(--text); background: rgba(255, 255, 255, 0.38); }
+    .nav button:hover { color: var(--text); background: var(--nav-hover); }
     .nav button.active {
-      background: rgba(255, 255, 255, 0.78); color: var(--text);
-      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      background: var(--nav-active-bg); color: var(--text);
+      box-shadow: var(--nav-active-shadow);
     }
     .nav-count {
       font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
       background: var(--border); color: var(--text-secondary);
     }
     .nav button.active .nav-count { background: var(--primary-soft); color: var(--primary); }
+    .theme-toggle {
+      background: var(--btn-sec-bg); color: var(--text);
+      border: 1px solid var(--border-strong); border-radius: 999px;
+      padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 6px;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    .theme-toggle:hover { background: var(--btn-sec-hover); }
     .status-pill {
       display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600;
       padding: 4px 10px; border-radius: 999px; border: 1px solid transparent; white-space: nowrap;
@@ -1485,11 +1928,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
     .btn:hover { background: var(--primary-hover); }
     .btn.sec {
-      background: rgba(255, 255, 255, 0.48); color: var(--text);
+      background: var(--btn-sec-bg); color: var(--text);
       border: 1px solid var(--border-strong);
       backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);
     }
-    .btn.sec:hover { background: rgba(255, 255, 255, 0.76); }
+    .btn.sec:hover { background: var(--btn-sec-hover); }
     .btn.sm { padding: 6px 11px; font-size: 12px; border-radius: 7px; }
     .btn.warn { background: #d97706; }
     .btn.warn:hover { background: #b45309; }
@@ -1505,27 +1948,27 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .query-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
     .query-pill {
       display: inline-flex; align-items: center; gap: 7px;
-      background: var(--primary-soft); color: #1e40af; border: 1px solid #bfdbfe;
+      background: var(--primary-soft); color: var(--pill-query-color); border: 1px solid var(--pill-query-border);
       padding: 5px 10px 5px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
     }
     .query-pill button {
-      border: 0; background: rgba(37, 99, 235, 0.12); color: #1e40af;
+      border: 0; background: var(--pill-query-btn-bg); color: var(--pill-query-color);
       width: 18px; height: 18px; border-radius: 999px; cursor: pointer;
       display: inline-flex; align-items: center; justify-content: center;
       font-size: 13px; line-height: 1; padding: 0;
     }
-    .query-pill button:hover { background: rgba(37, 99, 235, 0.25); }
+    .query-pill button:hover { background: var(--pill-query-btn-hover); }
     .query-add-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .query-add-row input { flex: 1; min-width: 240px; }
     .filters { display: flex; flex-wrap: wrap; gap: 6px; }
     .chip {
-      background: rgba(255, 255, 255, 0.45); border: 1px solid var(--glass-border); color: var(--muted);
+      background: var(--chip-bg); border: 1px solid var(--glass-border); color: var(--muted);
       padding: 6px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 600; cursor: pointer;
       backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);
       transition: all 0.12s ease;
     }
-    .chip:hover { border-color: var(--border-strong); color: var(--text); background: rgba(255, 255, 255, 0.72); }
-    .chip.active { background: var(--text); color: #fff; border-color: var(--text); }
+    .chip:hover { border-color: var(--border-strong); color: var(--text); background: var(--chip-hover); }
+    .chip.active { background: var(--chip-active-bg); color: var(--chip-active-color); border-color: var(--chip-active-bg); }
     .lead {
       background: var(--card); border: 1px solid var(--glass-border); border-radius: 14px;
       padding: 18px 20px; margin-bottom: 12px; box-shadow: var(--glass-shadow);
@@ -1539,32 +1982,32 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .lead-role { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
     .lead-body {
       font-size: 13.5px; color: var(--text-secondary); white-space: pre-wrap;
-      background: rgba(255, 255, 255, 0.22); border: 1px solid rgba(255, 255, 255, 0.62); border-radius: 10px;
+      background: var(--subbox-bg); border: 1px solid var(--subbox-border); border-radius: 10px;
       padding: 10px 12px; margin-bottom: 12px;
     }
     .draft-box {
-      background: rgba(255, 255, 255, 0.24); border: 1px solid rgba(255, 255, 255, 0.62); border-radius: 11px;
+      background: var(--subbox-bg); border: 1px solid var(--subbox-border); border-radius: 11px;
       padding: 14px; margin-bottom: 12px;
     }
     .draft-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
     @media (max-width: 780px) { .draft-grid { grid-template-columns: 1fr; } }
     label { display: block; font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 5px; }
     input, textarea {
-      width: 100%; border: 1px solid rgba(148, 163, 184, 0.45); border-radius: 8px; padding: 8px 11px;
-      font-size: 13px; font-family: inherit; background: rgba(255, 255, 255, 0.42); color: var(--text);
+      width: 100%; border: 1px solid var(--input-border); border-radius: 8px; padding: 8px 11px;
+      font-size: 13px; font-family: inherit; background: var(--input-bg); color: var(--text);
       transition: border-color 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
     }
     input:focus, textarea:focus, select.sel:focus {
-      outline: none; border-color: var(--primary); background: rgba(255, 255, 255, 0.78);
-      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+      outline: none; border-color: var(--primary); background: var(--input-focus-bg);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
     }
     textarea { resize: vertical; min-height: 82px; }
     .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 12px; }
     .setup-grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; background: transparent; }
     th, td { text-align: left; padding: 10px 11px; border-bottom: 1px solid var(--border); vertical-align: top; background: transparent; }
-    th { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 700; background: rgba(255, 255, 255, 0.44); }
-    tbody tr:hover td { background: rgba(255, 255, 255, 0.42); }
+    th { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 700; background: var(--th-bg); }
+    tbody tr:hover td { background: var(--tr-hover); }
     .hidden { display: none !important; }
     .empty {
       text-align: center; padding: 36px 16px; color: var(--muted);
@@ -1574,13 +2017,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
     .toast {
       position: fixed; bottom: 20px; right: 20px; max-width: 400px; z-index: 60;
-      background: rgba(15, 23, 42, 0.88); color: #fff; padding: 11px 16px; border-radius: 11px;
+      background: rgba(15, 23, 42, 0.92); color: #fff; padding: 11px 16px; border-radius: 11px;
       backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
-      font-size: 13px; font-weight: 500; box-shadow: 0 10px 25px rgba(15,23,42,0.25);
+      font-size: 13px; font-weight: 500; box-shadow: 0 10px 25px rgba(15,23,42,0.35);
+      border: 1px solid rgba(255, 255, 255, 0.1);
     }
     .sheet-wrap {
       overflow: auto; max-height: 68vh; border: 1px solid var(--glass-border);
-      border-radius: 11px; background: rgba(255, 255, 255, 0.34);
+      border-radius: 11px; background: var(--sheet-wrap-bg);
       backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur);
     }
     .sheet-table { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
@@ -1594,23 +2038,23 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       white-space: normal; word-break: break-word; min-width: 220px; max-width: 340px; line-height: 1.4;
     }
     .sheet-table thead th {
-      position: sticky; top: 0; z-index: 3; background: rgba(255, 255, 255, 0.72);
+      position: sticky; top: 0; z-index: 3; background: var(--sheet-th-bg);
       backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
       color: var(--text); font-weight: 700; border-bottom: 2px solid var(--border);
       text-transform: none; letter-spacing: 0; font-size: 12px;
     }
     .sheet-table th.col-num, .sheet-table td.col-num {
-      position: sticky; left: 0; z-index: 2; background: rgba(255, 255, 255, 0.68); color: var(--muted);
+      position: sticky; left: 0; z-index: 2; background: var(--sheet-num-bg); color: var(--muted);
       width: 44px; min-width: 44px; text-align: center; font-variant-numeric: tabular-nums;
     }
     .sheet-table thead th.col-num { z-index: 4; }
-    .sheet-table tbody tr:hover td { background: rgba(255, 255, 255, 0.44); }
-    .sheet-table tbody tr:hover td.col-num { background: rgba(255, 255, 255, 0.74); }
+    .sheet-table tbody tr:hover td { background: var(--tr-hover); }
+    .sheet-table tbody tr:hover td.col-num { background: var(--sheet-num-hover); }
     .link { color: var(--primary); text-decoration: none; font-weight: 600; }
     .link:hover { text-decoration: underline; }
     select.sel {
-      border: 1px solid rgba(148, 163, 184, 0.45); border-radius: 8px; padding: 8px 10px;
-      font-size: 13px; font-family: inherit; background: rgba(255, 255, 255, 0.45); color: var(--text);
+      border: 1px solid var(--input-border); border-radius: 8px; padding: 8px 10px;
+      font-size: 13px; font-family: inherit; background: var(--input-bg); color: var(--text);
     }
   </style>
 </head>
@@ -1629,8 +2073,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="row">
         <span id="li-badge" class="status-pill status-neutral">Checking LinkedIn...</span>
+        <button id="theme-toggle" type="button" class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle dark mode">Dark Mode</button>
         <nav class="nav">
           <button id="nav-leads" class="active" onclick="goTab('leads')">Leads <span id="nav-leads-cnt" class="nav-count">0</span></button>
+          <button id="nav-post" onclick="goTab('post')">Post Studio <span id="nav-post-cnt" class="nav-count">0</span></button>
           <button id="nav-contacts" onclick="goTab('contacts')">Contacts <span id="nav-contacts-cnt" class="nav-count">0</span></button>
           <button id="nav-data" onclick="goTab('data')">Data Sheet</button>
           <button id="nav-setup" onclick="goTab('setup')">Setup</button>
@@ -1696,6 +2142,89 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div id="leads-list"></div>
+    </section>
+
+    <!-- TAB 1B: POST STUDIO (Daily HR Posts + Harness Memory + Human Approval) -->
+    <section id="tab-post" class="hidden">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">HR Post Studio &amp; Harness Memory</h2>
+          <p class="section-sub">Plan daily LinkedIn job &amp; hiring posts from a prompt (or Telegram <code>/post</code>), scrub AI tells, and publish only on your approval.</p>
+        </div>
+        <div class="row">
+          <button id="btn-posting-gate" class="btn sec" onclick="togglePostingGate()">Posting: OFF (Safe Mode)</button>
+          <button class="btn sec sm" onclick="refreshState()">Refresh</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header" style="margin-bottom: 10px;">
+          <div>
+            <h2>Prompt Box &mdash; What are we posting today?</h2>
+            <p class="hint" style="margin-bottom: 0;">Enter job details, client placement wins, or HR insights. The AI rotates hooks automatically so daily posts never look spammy.</p>
+          </div>
+          <span class="status-pill status-neutral">Posting Limit: <span id="ps-daily-cap">Unlimited</span></span>
+        </div>
+
+        <textarea id="ps-prompt" style="min-height: 92px; margin-bottom: 12px;" placeholder="e.g. Hiring 3 Senior Java Developers in Pune (4-7 yrs exp, Spring Boot, Microservices, hybrid). Immediate joiners preferred. Invite candidates to comment JAVA or DM me."></textarea>
+
+        <div class="grid-2" style="margin-bottom: 12px;">
+          <div>
+            <label for="ps-pillar">Post Pillar</label>
+            <select id="ps-pillar" class="sel" style="width: 100%;">
+              <option value="job_opening">Daily Job Opening</option>
+              <option value="client_win">Client Placement Win</option>
+              <option value="hiring_insight">HR / Hiring Insight</option>
+              <option value="custom">Custom Brief</option>
+            </select>
+          </div>
+          <div>
+            <label for="ps-goal">Primary Goal</label>
+            <select id="ps-goal" class="sel" style="width: 100%;">
+              <option value="comments">Comments &amp; Inbound DMs</option>
+              <option value="saves">Saves</option>
+              <option value="likes">Likes &amp; Reach</option>
+              <option value="reposts">Reposts / Referrals</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row" style="justify-content: space-between;">
+          <span class="hint" style="margin: 0;">Telegram commands: <code>/post &lt;brief&gt;</code> &bull; <code>/find</code> &bull; <code>/status</code> &bull; <code>/approve &lt;id&gt;</code></span>
+          <button id="btn-ps-plan" class="btn" onclick="planSocialPost()">Plan &amp; Humanize Post</button>
+        </div>
+      </div>
+
+      <div id="ps-drafts-list"></div>
+
+      <div class="card" style="margin-top: 16px;">
+        <div class="card-header">
+          <div>
+            <h2>Harness Memory (Learns From Your Edits)</h2>
+            <p class="hint" style="margin-bottom: 0;">Approved posts (<span id="ps-gold-count">0</span> saved) and explicit rules guide every future draft. Rules change only when you click Approve.</p>
+          </div>
+          <button type="button" class="btn sec sm" onclick="toggleMemoryEditor()">Edit Voice &amp; Story Bank</button>
+        </div>
+
+        <div id="ps-pending-rules"></div>
+        <div id="ps-active-rules" style="margin-top: 10px;"></div>
+
+        <div id="ps-memory-editor" class="hidden" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border);">
+          <div class="draft-grid">
+            <div>
+              <label for="ps-voice-profile">Voice Profile (<code>voice-profile.md</code>)</label>
+              <textarea id="ps-voice-profile" style="min-height: 130px;"></textarea>
+            </div>
+            <div>
+              <label for="ps-story-bank">Story Bank &amp; Placement Facts (<code>story-bank.md</code>)</label>
+              <textarea id="ps-story-bank" style="min-height: 130px;"></textarea>
+            </div>
+          </div>
+          <div class="row" style="margin-top: 10px;">
+            <button type="button" class="btn sm" onclick="saveMemoryDocs()">Save Voice &amp; Story Bank</button>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- TAB 2: CONTACTS (Apollo/ZoomInfo-style B2B Lead Finder) -->
@@ -1805,11 +2334,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="card">
           <h2>1. LinkedIn Account &amp; Outreach Safety</h2>
           <p class="hint">Sign in once &mdash; your password is never stored, only your active session cookies.</p>
-          <div class="row" style="margin-bottom: 12px;">
+          <div class="row" style="margin-bottom: 8px;">
             <span id="setup-li-status" class="status-pill status-neutral">Checking...</span>
             <button class="btn sec sm" onclick="verifyLinkedIn()">Test Connection</button>
             <button class="btn sm" onclick="toggleReconnect()">Connect / Switch Account</button>
+            <button class="btn danger sm" onclick="disconnectLinkedIn()">Disconnect</button>
           </div>
+          <div id="li-profile-detail" class="hint" style="margin: 0 0 10px;"></div>
           <div id="reconnect-box" class="hidden" style="padding-top: 12px; border-top: 1px solid var(--border);">
             <div id="pw-login-box">
               <div class="grid-2">
@@ -1882,6 +2413,56 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             </table>
           </div>
         </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>3. WhatsApp Command Bot (Direct Chat Control)</h2>
+              <p class="hint" style="margin-bottom:0;">Link a WhatsApp number via QR or 8-digit pairing code to send <code>/post</code>, <code>/approve &lt;id&gt;</code>, <code>/find</code>, and <code>/status</code> right from WhatsApp.</p>
+            </div>
+            <span id="wa-bot-badge" class="status-pill status-neutral">Checking WhatsApp...</span>
+          </div>
+
+          <div class="draft-grid">
+            <div class="draft-box" style="display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center;">
+              <div id="wa-qr-area" style="min-height:170px; display:flex; flex-direction:column; align-items:center; justify-content:center;">
+                <span class="hint" style="margin:0;">Loading WhatsApp status...</span>
+              </div>
+              <div class="row" style="margin-top:12px;">
+                <button type="button" class="btn sec sm" onclick="refreshWaBot()">Refresh QR / Status</button>
+                <button type="button" class="btn sec sm" onclick="resetWaBot()">Reset / New QR</button>
+              </div>
+            </div>
+
+            <div style="display:flex; flex-direction:column; gap:12px;">
+              <div>
+                <label for="wa-whitelist">Authorized Admin WhatsApp Phone(s) (comma-separated, e.g. 919876543210)</label>
+                <div class="row">
+                  <input id="wa-whitelist" placeholder="919876543210" style="flex:1;" />
+                  <button type="button" class="btn sm" onclick="saveWaWhitelist()">Save Numbers</button>
+                </div>
+                <div class="hint" style="margin:4px 0 0;">Only these numbers (plus self-chat prefixed with <code>/</code>) can send commands. Random chats are ignored.</div>
+              </div>
+
+              <div>
+                <label for="wa-pair-phone">Or Link via 8-Digit Pairing Code (phone with country code)</label>
+                <div class="row">
+                  <input id="wa-pair-phone" placeholder="919876543210" style="flex:1;" />
+                  <button type="button" class="btn sec sm" onclick="requestWaPairingCode()">Get Code</button>
+                </div>
+                <div id="wa-pair-code-box" class="hint" style="margin:6px 0 0; font-weight:700;"></div>
+              </div>
+
+              <div>
+                <label for="wa-test-phone">Send Test Message from Bot</label>
+                <div class="row">
+                  <input id="wa-test-phone" placeholder="919876543210" style="flex:1;" />
+                  <button type="button" class="btn sec sm" onclick="sendWaTest()">Test Reply</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -1932,7 +2513,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       activeTab = tab;
       document.querySelector('.shell').classList.toggle('wide', tab === 'data');
       document.getElementById('header-inner').classList.toggle('wide', tab === 'data');
-      ['leads', 'contacts', 'data', 'setup', 'activity'].forEach(t => {
+      ['leads', 'post', 'contacts', 'data', 'setup', 'activity'].forEach(t => {
         document.getElementById('nav-' + t).className = (t === tab ? 'active' : '');
         document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
       });
@@ -2029,27 +2610,63 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         state = s;
 
         const liOk = s.flags.cookie_connected;
+        const prof = s.flags.linkedin_profile || {};
+        const profName = (prof.name || '').trim();
         const badge = document.getElementById('li-badge');
-        badge.textContent = liOk ? 'LinkedIn: Connected' : 'LinkedIn: Not Connected';
+        badge.textContent = liOk ? (profName ? `LinkedIn: ${profName}` : 'LinkedIn: Connected') : 'LinkedIn: Not Connected';
         badge.className = 'status-pill ' + (liOk ? 'status-ok' : 'status-warn');
 
         const sBadge = document.getElementById('setup-li-status');
-        sBadge.textContent = liOk ? `Connected (${s.flags.identity_name})` : 'Not Connected';
+        sBadge.textContent = liOk
+          ? (profName ? `Connected: ${profName}` : `Connected (${s.flags.identity_name})`)
+          : 'Not Connected';
         sBadge.className = 'status-pill ' + (liOk ? 'status-ok' : 'status-warn');
+
+        const detailEl = document.getElementById('li-profile-detail');
+        if (detailEl) {
+          if (liOk && profName) {
+            const hl = prof.headline ? ` — ${esc(prof.headline)}` : '';
+            const lnk = prof.profile_url ? ` · <a href="${esc(prof.profile_url)}" target="_blank" style="color:var(--brand); font-weight:600;">View profile</a>` : '';
+            detailEl.innerHTML = `Active LinkedIn account (<code>${esc(s.flags.identity_name)}</code>): <strong>${esc(profName)}</strong>${hl}${lnk}`;
+          } else if (liOk) {
+            detailEl.innerHTML = `Session saved under <code>${esc(s.flags.identity_name)}</code>. Click <strong>Test Connection</strong> to show which LinkedIn profile is signed in.`;
+          } else {
+            detailEl.textContent = 'No LinkedIn account signed in right now. Click Connect / Switch Account to sign in.';
+          }
+        }
+        const idInput = document.getElementById('li-identity');
+        if (idInput && document.activeElement !== idInput && s.flags.identity_name) {
+          idInput.value = s.flags.identity_name;
+        }
 
         const actionsOn = s.flags.enable_linkedin_actions;
         const safeBtn = document.getElementById('btn-safe-mode');
         safeBtn.textContent = actionsOn ? 'Sending: ON' : 'Sending: OFF (Safe Mode)';
         safeBtn.className = actionsOn ? 'btn warn' : 'btn sec';
+
+        const postingOn = Boolean(s.flags.enable_linkedin_posting);
+        const postGateBtn = document.getElementById('btn-posting-gate');
+        if (postGateBtn) {
+          postGateBtn.textContent = postingOn ? 'Posting: ON' : 'Posting: OFF (Safe Mode)';
+          postGateBtn.className = postingOn ? 'btn warn' : 'btn sec';
+        }
+        const capEl = document.getElementById('ps-daily-cap');
+        if (capEl && s.rate_limits && s.rate_limits.post !== undefined) {
+          capEl.textContent = Number(s.rate_limits.post) > 0 ? `${s.rate_limits.post}/day` : 'Unlimited';
+        }
         const connectBox = document.getElementById('opt-send-connect');
         if (connectBox) connectBox.checked = Boolean(s.flags.enable_linkedin_connect);
 
         const leads = s.leads || [];
         const readyCount = leads.filter(l => l.status === 'qualified').length;
+        const postDrafts = s.post_drafts || [];
+        const pendingPostCount = postDrafts.filter(d => d.status === 'awaiting_approval').length;
         document.getElementById('st-ready').textContent = readyCount;
         document.getElementById('st-total').textContent = leads.length;
         document.getElementById('st-sent').textContent = leads.filter(l => l.status === 'actioned').length;
         document.getElementById('nav-leads-cnt').textContent = readyCount;
+        const navPostCnt = document.getElementById('nav-post-cnt');
+        if (navPostCnt) navPostCnt.textContent = pendingPostCount;
         document.getElementById('nav-contacts-cnt').textContent = (s.prospects || []).length;
 
         const searchInput = document.getElementById('searches-input');
@@ -2059,6 +2676,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         renderSearchChips(s.searches || []);
 
         renderLeads(leads);
+        renderPostStudio(postDrafts, s.post_memory || {});
         renderContacts(s.prospects || []);
         renderDataSheet();
         renderClients(s.clients || []);
@@ -2297,10 +2915,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       msg.textContent = 'Checking LinkedIn connection...';
       try {
         const res = await api('/api/linkedin/verify', { method: 'POST' });
-        msg.textContent = res.connected ? 'Connected! Your LinkedIn feed opened normally.' : ('Not connected: ' + res.detail);
-        notify(res.connected ? 'LinkedIn connection verified.' : 'LinkedIn session needs login.');
+        msg.textContent = res.connected ? (res.detail || 'Connected! Your LinkedIn feed opened normally.') : ('Not connected: ' + res.detail);
+        notify(res.connected ? (res.profile && res.profile.name ? `Connected as ${res.profile.name}` : 'LinkedIn connection verified.') : 'LinkedIn session needs login.');
         await refreshState();
       } catch (e) { msg.textContent = 'Check failed: ' + e.message; }
+    }
+
+    async function disconnectLinkedIn() {
+      const msg = document.getElementById('verify-msg');
+      try {
+        await api('/api/linkedin/disconnect', { method: 'POST' });
+        document.getElementById('reconnect-box').classList.remove('hidden');
+        msg.textContent = 'Disconnected old LinkedIn account. Enter the LinkedIn email/password or cookie for the account you want to use.';
+        notify('LinkedIn account disconnected.');
+        await refreshState();
+      } catch (e) { notify('Error disconnecting: ' + e.message); }
     }
 
     async function resetSafetyLock() {
@@ -2420,7 +3049,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     function formatSheetCell(key, val) {
       if (val === null || val === undefined || val === '') {
-        return '<span style="color:#cbd5e1;">—</span>';
+        return '<span style="color:var(--empty-dash);">—</span>';
       }
       const s = String(val);
       if (key === 'record_type') {
@@ -2552,8 +3181,332 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       } catch (e) { notify('Error: ' + e.message); }
     }
 
+    function syncThemeToggleLabel() {
+      const btn = document.getElementById('theme-toggle');
+      if (!btn) return;
+      const isDark = document.documentElement.classList.contains('dark');
+      btn.textContent = isDark ? '☀ Light' : '☾ Dark';
+      btn.title = isDark ? 'Switch to light mode' : 'Switch to dark mode';
+    }
+
+    function toggleTheme() {
+      const isDark = document.documentElement.classList.toggle('dark');
+      try { localStorage.setItem('bd_theme', isDark ? 'dark' : 'light'); } catch (_) {}
+      syncThemeToggleLabel();
+    }
+
+    const postEdits = {};
+
+    function onPostEditInput(draftId) {
+      const el = document.getElementById(`ps-text-${draftId}`);
+      if (!el) return;
+      postEdits[draftId] = { text: el.value, dirty: true };
+      const cnt = document.getElementById(`ps-chars-${draftId}`);
+      if (cnt) cnt.textContent = `${el.value.length}/3000 chars`;
+    }
+
+    function postStatusBadge(st) {
+      if (st === 'published') return '<span class="status-pill status-ok">Published</span>';
+      if (st === 'approved' || st === 'publishing') return `<span class="status-pill status-ok">${esc(st)}</span>`;
+      if (st === 'awaiting_approval') return '<span class="status-pill status-warn">Awaiting Approval</span>';
+      if (st === 'failed') return '<span class="status-pill status-err">Failed</span>';
+      return `<span class="status-pill status-neutral">${esc(st)}</span>`;
+    }
+
+    function renderPostStudio(drafts, mem) {
+      const box = document.getElementById('ps-drafts-list');
+      if (box && !(document.activeElement && box.contains(document.activeElement))) {
+        if (!drafts.length) {
+          box.innerHTML = '<div class="empty">No LinkedIn post drafts yet. Type a brief above or send <code>/post &lt;brief&gt;</code> on Telegram.</div>';
+        } else {
+          box.innerHTML = drafts.map(d => {
+            const edit = postEdits[d.id];
+            const txt = (edit && edit.dirty) ? edit.text : (d.approved_text || d.draft_text || '');
+            const hooks = Array.isArray(d.hooks_json) ? d.hooks_json : [];
+            const qa = d.judge_json || {};
+            const blockers = qa.blockers || [];
+            const warnings = qa.warnings || [];
+            const dec = qa.decider || null;
+            const locked = d.status === 'published' || d.status === 'publishing';
+            return `
+              <div class="lead">
+                <div class="lead-head">
+                  <div>
+                    <div class="lead-name">Post #${d.id} &mdash; ${esc(d.pillar || 'job_opening')} <span class="hint" style="display:inline;">(${esc(d.source_channel || 'web')} &bull; ${esc(d.chosen_formula || '')})</span></div>
+                    <div class="lead-role">Brief: ${esc((d.user_prompt || '').slice(0, 140))}</div>
+                  </div>
+                  ${postStatusBadge(d.status)}
+                </div>
+
+                ${hooks.length > 1 && !locked ? `
+                  <div style="margin-bottom: 10px;">
+                    <div class="hint" style="margin-bottom: 6px;">Pick a hook option (logs preference to Harness Memory):</div>
+                    <div class="filters">
+                      ${hooks.map((h, i) => `
+                        <button type="button" class="chip ${h.hook_line === d.chosen_hook ? 'active' : ''}" onclick="selectPostHook(${d.id}, ${i})">
+                          ${esc(h.formula_code || '')}: ${esc((h.hook_line || '').slice(0, 55))}${(h.hook_line || '').length > 55 ? '...' : ''}
+                        </button>
+                      `).join('')}
+                    </div>
+                  </div>
+                ` : ''}
+
+                <div class="draft-box">
+                  <div class="row" style="justify-content: space-between; margin-bottom: 6px;">
+                    <label for="ps-text-${d.id}" style="margin: 0;">Humanized Post Text</label>
+                    <span id="ps-chars-${d.id}" style="font-size: 11px; color: var(--muted);">${txt.length}/3000 chars</span>
+                  </div>
+                  <textarea id="ps-text-${d.id}" style="min-height: 170px;" ${locked ? 'readonly' : ''} oninput="onPostEditInput(${d.id})">${esc(txt)}</textarea>
+                  ${blockers.length ? `<div style="margin-top: 8px; color: var(--err-text); font-size: 12px;">Blockers: ${esc(blockers.join(' | '))}</div>` : ''}
+                  ${warnings.length ? `<div style="margin-top: 6px; color: var(--warn-text); font-size: 12px;">QA Notes: ${esc(warnings.join(' | '))}</div>` : ''}
+                  ${dec ? `<div style="margin-top: 6px; font-size: 11.5px; color: var(--muted);">Decision QA (${esc(dec.tone && dec.tone.choice || '')}): Safe ${(Number(dec.safe_for_linkedin && dec.safe_for_linkedin.noul || 0) * 100).toFixed(0)}% &bull; Readiness ${(Number(dec.readiness && dec.readiness.score || 0) * 100).toFixed(0)}%</div>` : ''}
+                  ${d.error ? `<div style="margin-top: 6px; color: var(--err-text); font-size: 12px;">Note: ${esc(d.error)}</div>` : ''}
+                </div>
+
+                <div class="row">
+                  ${!locked ? `<button type="button" class="btn sec sm" onclick="saveSocialDraft(${d.id})">Save Edits</button>` : ''}
+                  ${!locked && d.status !== 'cancelled' ? `<button type="button" class="btn sm" onclick="approveAndPublishPost(${d.id})">Approve &amp; Publish on LinkedIn</button>` : ''}
+                  ${d.status === 'awaiting_approval' ? `<button type="button" class="btn sec sm" onclick="cancelSocialDraft(${d.id})">Cancel</button>` : ''}
+                </div>
+              </div>
+            `;
+          }).join('');
+        }
+      }
+
+      const goldEl = document.getElementById('ps-gold-count');
+      if (goldEl) goldEl.textContent = (mem.gold_posts || []).length;
+
+      const pendEl = document.getElementById('ps-pending-rules');
+      if (pendEl) {
+        const props = mem.pending_proposals || [];
+        pendEl.innerHTML = props.length
+          ? '<div style="font-size:12px;font-weight:700;margin-bottom:6px;">Proposed Rules From Your Edits (Waiting for Your Approval):</div>' +
+            props.map(p => `
+              <div class="draft-box" style="margin-bottom:8px; padding:10px 12px;">
+                <div style="font-size:13px;font-weight:600;">[${esc(p.id)}] ${esc(p.rule || '')}</div>
+                <div class="hint" style="margin:4px 0 8px;">${esc(p.observed || '')}</div>
+                <div class="row">
+                  <button type="button" class="btn sm" onclick="decideRubricRule('${esc(p.id)}', true)">Approve Rule</button>
+                  <button type="button" class="btn sec sm" onclick="decideRubricRule('${esc(p.id)}', false)">Reject</button>
+                </div>
+              </div>
+            `).join('')
+          : '<div class="hint" style="margin-bottom:0;">No pending rule proposals. Edit a draft before approving and the system will learn your preferences automatically.</div>';
+      }
+
+      const actEl = document.getElementById('ps-active-rules');
+      if (actEl) {
+        const rules = mem.active_rules || [];
+        actEl.innerHTML = rules.length
+          ? '<div style="font-size:12px;font-weight:700;margin-bottom:4px;">Active Voice Rules (' + rules.length + '):</div>' +
+            rules.map(r => `<div style="font-size:12.5px; color:var(--muted);">&bull; [${esc(r.id)}] ${esc(r.rule || '')}</div>`).join('')
+          : '';
+      }
+
+      const vpEl = document.getElementById('ps-voice-profile');
+      if (vpEl && document.activeElement !== vpEl && !vpEl.dataset.loaded) {
+        vpEl.value = mem.voice_profile || '';
+        vpEl.dataset.loaded = '1';
+      }
+      const sbEl = document.getElementById('ps-story-bank');
+      if (sbEl && document.activeElement !== sbEl && !sbEl.dataset.loaded) {
+        sbEl.value = mem.story_bank || '';
+        sbEl.dataset.loaded = '1';
+      }
+    }
+
+    async function togglePostingGate() {
+      if (!state) return;
+      const next = !state.flags.enable_linkedin_posting;
+      try {
+        await api('/api/settings/gates', { method: 'POST', body: JSON.stringify({ enable_linkedin_posting: next }) });
+        notify(next ? 'Posting gate ON — approved posts will publish to LinkedIn.' : 'Posting Safe Mode ON — posts stay parked after approval.');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function planSocialPost() {
+      const prompt = (document.getElementById('ps-prompt').value || '').trim();
+      if (prompt.length < 5) { notify('Enter your job details or post brief first.'); return; }
+      const pillar = document.getElementById('ps-pillar').value;
+      const goal = document.getElementById('ps-goal').value;
+      const btn = document.getElementById('btn-ps-plan');
+      btn.disabled = true;
+      btn.textContent = 'Planning & Humanizing...';
+      try {
+        await api('/api/social-posts/plan', {
+          method: 'POST',
+          body: JSON.stringify({ prompt, pillar, goal, source_channel: 'web' }),
+        });
+        document.getElementById('ps-prompt').value = '';
+        notify('Post planned & humanized — review and approve below.');
+        await refreshState();
+      } catch (e) {
+        notify('Error: ' + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Plan & Humanize Post';
+      }
+    }
+
+    async function selectPostHook(draftId, idx) {
+      try {
+        await api(`/api/social-posts/${draftId}/select-hook?hook_index=${idx}`, { method: 'POST' });
+        if (postEdits[draftId]) postEdits[draftId].dirty = false;
+        notify('Updated hook & logged preference to Harness Memory.');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function saveSocialDraft(draftId) {
+      const el = document.getElementById(`ps-text-${draftId}`);
+      if (!el) return;
+      try {
+        await api(`/api/social-posts/${draftId}`, {
+          method: 'PUT',
+          body: JSON.stringify({ draft_text: el.value }),
+        });
+        postEdits[draftId] = { text: el.value, dirty: false };
+        notify('Draft saved & QA re-checked.');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function approveAndPublishPost(draftId) {
+      const el = document.getElementById(`ps-text-${draftId}`);
+      const approved_text = el ? el.value : null;
+      try {
+        const res = await api(`/api/social-posts/${draftId}/approve`, {
+          method: 'POST',
+          body: JSON.stringify({ approved_text, publish_now: true }),
+        });
+        if (postEdits[draftId]) postEdits[draftId].dirty = false;
+        notify(
+          res.posting_enabled
+            ? `Approved! Queued humanoid upload (task ${res.task_id || ''}).`
+            : 'Approved & saved to Harness Memory (Posting Safe Mode is OFF — enable Posting ON to upload).'
+        );
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function cancelSocialDraft(draftId) {
+      try {
+        await api(`/api/social-posts/${draftId}/cancel`, { method: 'POST' });
+        notify('Draft cancelled.');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    function toggleMemoryEditor() {
+      document.getElementById('ps-memory-editor').classList.toggle('hidden');
+    }
+
+    async function saveMemoryDocs() {
+      const voice_profile = document.getElementById('ps-voice-profile').value;
+      const story_bank = document.getElementById('ps-story-bank').value;
+      try {
+        await api('/api/social-posts/memory', {
+          method: 'PUT',
+          body: JSON.stringify({ voice_profile, story_bank }),
+        });
+        notify('Saved Voice Profile & Story Bank to Harness Memory.');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function decideRubricRule(proposalId, approve) {
+      try {
+        await api('/api/social-posts/memory/rule', {
+          method: 'POST',
+          body: JSON.stringify({ proposal_id: proposalId, approve }),
+        });
+        notify(approve ? `Approved rule ${proposalId} into active memory.` : `Rejected rule ${proposalId}.`);
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function refreshWaBot() {
+      const badge = document.getElementById('wa-bot-badge');
+      const area = document.getElementById('wa-qr-area');
+      const wl = document.getElementById('wa-whitelist');
+      try {
+        const st = await api('/api/whatsapp/status');
+        if (wl && document.activeElement !== wl && !wl.dataset.loaded && Array.isArray(st.whitelist)) {
+          wl.value = st.whitelist.join(', ');
+          wl.dataset.loaded = '1';
+        }
+        if (st.ready) {
+          badge.textContent = st.connected_phone ? `Connected (${st.connected_phone})` : 'Connected';
+          badge.className = 'status-pill status-ok';
+          area.innerHTML = `<div style="font-weight:700; color:var(--ok-text); margin-bottom:4px;">WhatsApp Bot Active</div><div class="hint" style="margin:0;">Message <code>/help</code> or <code>/post ...</code> from an authorized number (or Message Yourself with <code>/</code>).</div>`;
+          return;
+        }
+        badge.textContent = st.status || 'disconnected';
+        badge.className = 'status-pill status-warn';
+        const q = await api('/api/whatsapp/qr');
+        if (q.qr_data_url) {
+          area.innerHTML = `<img src="${esc(q.qr_data_url)}" alt="WhatsApp QR" style="width:190px; height:190px; border-radius:10px; background:#fff; padding:8px;" /><div class="hint" style="margin:8px 0 0;">Scan in WhatsApp &rarr; Linked Devices</div>`;
+        } else {
+          area.innerHTML = `<div class="hint" style="margin:0;">${esc(q.error || 'Initializing QR code... click Refresh in 3s.')}</div>`;
+        }
+      } catch (e) {
+        if (badge) { badge.textContent = 'unreachable'; badge.className = 'status-pill status-err'; }
+        if (area) area.innerHTML = `<div class="hint" style="margin:0;">WhatsApp service unavailable: ${esc(e.message)}</div>`;
+      }
+    }
+
+    async function resetWaBot() {
+      try {
+        await api('/api/whatsapp/reset', { method: 'POST' });
+        notify('Resetting WhatsApp session...');
+        setTimeout(refreshWaBot, 1800);
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function saveWaWhitelist() {
+      const phones = (document.getElementById('wa-whitelist').value || '').trim();
+      try {
+        const res = await api('/api/whatsapp/whitelist', {
+          method: 'PUT',
+          body: JSON.stringify({ phones }),
+        });
+        document.getElementById('wa-whitelist').value = (res.whitelist || []).join(', ');
+        notify('Saved authorized WhatsApp phone number(s).');
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function requestWaPairingCode() {
+      const phone = (document.getElementById('wa-pair-phone').value || '').trim();
+      const box = document.getElementById('wa-pair-code-box');
+      if (!phone) { notify('Enter phone number with country code (e.g. 919876543210).'); return; }
+      try {
+        const res = await api('/api/whatsapp/pairing-code', {
+          method: 'POST',
+          body: JSON.stringify({ phone }),
+        });
+        box.textContent = `Pairing Code: ${res.pairing_code} (Enter in WhatsApp -> Linked Devices -> Link with phone number)`;
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function sendWaTest() {
+      const phone = (document.getElementById('wa-test-phone').value || '').trim();
+      if (!phone) { notify('Enter target phone number.'); return; }
+      try {
+        await api('/api/whatsapp/test-send', {
+          method: 'POST',
+          body: JSON.stringify({ phone, message: 'Zodiac LinkedIn Automation Bot is connected! Send /help for commands.' }),
+        });
+        notify('Test WhatsApp message sent!');
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    syncThemeToggleLabel();
     refreshState();
+    refreshWaBot();
     setInterval(refreshState, 8000);
+    setInterval(() => { if (activeTab === 'setup') refreshWaBot(); }, 4000);
   </script>
 </body>
 </html>

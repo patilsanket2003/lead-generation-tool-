@@ -6,3 +6,4 @@ dockerfilePath = "Dockerfile"
 startCommand = "/app/start.sh"
 healthcheckPath = "/live"
 restartPolicyType = "ON_FAILURE"
+

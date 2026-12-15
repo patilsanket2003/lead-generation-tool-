@@ -42,6 +42,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://bd_agent:bd_agent@postgres:5432/bd_agent}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       STEALTH_HEADLESS: ${STEALTH_HEADLESS:-true}
+      WHATSAPP_SERVICE_URL: ${WHATSAPP_SERVICE_URL:-http://whatsapp:4000}
+      WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:-bd-agent-wa-secret}
     ports:
       - "8000:8000"
     depends_on:
@@ -65,6 +67,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://bd_agent:bd_agent@postgres:5432/bd_agent}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       STEALTH_HEADLESS: ${STEALTH_HEADLESS:-true}
+      WHATSAPP_SERVICE_URL: ${WHATSAPP_SERVICE_URL:-http://whatsapp:4000}
+      WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:-bd-agent-wa-secret}
     depends_on:
       postgres:
         condition: service_healthy
@@ -88,6 +92,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://bd_agent:bd_agent@postgres:5432/bd_agent}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       STEALTH_HEADLESS: ${STEALTH_HEADLESS:-true}
+      WHATSAPP_SERVICE_URL: ${WHATSAPP_SERVICE_URL:-http://whatsapp:4000}
+      WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:-bd-agent-wa-secret}
     depends_on:
       postgres:
         condition: service_healthy
@@ -96,8 +102,22 @@ services:
     volumes:
       - sessions_data:/app/.sessions
 
+  whatsapp:
+    build:
+      context: ./whatsapp
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      PORT: 4000
+      WHATSAPP_DATA_DIR: /app/.wa_auth
+      BACKEND_WEBHOOK_URL: http://api:8000/webhook/whatsapp
+      WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:-bd-agent-wa-secret}
+    volumes:
+      - whatsapp_sessions:/app/.wa_auth
+
 volumes:
   postgres_data:
   redis_data:
   sessions_data:
+  whatsapp_sessions:
 

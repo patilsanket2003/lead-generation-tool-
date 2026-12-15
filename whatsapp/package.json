@@ -1,0 +1,19 @@
+{
+  "name": "bd-agent-whatsapp-bot",
+  "version": "1.0.0",
+  "description": "Internal Baileys WhatsApp bot service for LinkedIn Automation commands & approvals",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@hapi/boom": "^10.0.1",
+    "@whiskeysockets/baileys": "^7.2.0",
+    "dotenv": "^16.6.1",
+    "express": "^5.2.1",
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.4"
+  }
+}
+

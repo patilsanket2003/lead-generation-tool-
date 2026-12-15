@@ -63,6 +63,7 @@ def check_warmup(identity_name: str, action_type: str) -> dict[str, Any]:
         "comment": "comments_sent",
         "connect": "connects_sent",
         "dm": "dms_sent",
+        "post": "posts_sent",
     }
     if action_type not in action_column_map:
         raise ValueError(f"Unsupported action_type for warm-up check: {action_type}")

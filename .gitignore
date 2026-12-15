@@ -18,6 +18,8 @@ sessions/
 .DS_Store
 dist/
 build/
+node_modules/
+.wa_auth/
 * 2
 * 2.*
 

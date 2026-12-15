@@ -208,3 +208,125 @@ def set_feature_flag(flag_name: str, enabled: bool) -> None:
         except Exception as exc:
             logger.warning("Failed to persist flag %s in Redis: %s", flag_name, exc)
 
+
+def get_active_identity_name() -> str:
+    """Return active LinkedIn identity name from Redis, falling back to env or bd-bot-1."""
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if redis_url:
+        try:
+            client = redis.Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=1)
+            val = (client.get("bd_agent:linkedin:active_identity") or "").strip()
+            if val:
+                return val
+        except Exception:
+            pass
+    return os.getenv("STEALTH_IDENTITY_NAME", "bd-bot-1").strip() or "bd-bot-1"
+
+
+def set_active_identity_name(identity_name: str) -> str:
+    """Persist active LinkedIn identity name across API and Celery workers via Redis."""
+    clean = (identity_name or "").strip() or "bd-bot-1"
+    os.environ["STEALTH_IDENTITY_NAME"] = clean
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if redis_url:
+        try:
+            client = redis.Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=1)
+            client.set("bd_agent:linkedin:active_identity", clean)
+        except Exception as exc:
+            logger.warning("Failed to persist active identity in Redis: %s", exc)
+    return clean
+
+
+def get_connected_linkedin_profile(identity_name: Optional[str] = None) -> dict[str, str]:
+    """Return cached LinkedIn profile info (name, headline, profile_url) for an identity."""
+    ident = (identity_name or get_active_identity_name()).strip() or "bd-bot-1"
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if redis_url:
+        try:
+            client = redis.Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=1)
+            raw = client.get(f"bd_agent:linkedin:profile:{ident}")
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return {str(k): str(v or "") for k, v in parsed.items()}
+        except Exception:
+            pass
+    return {}
+
+
+def set_connected_linkedin_profile(
+    identity_name: str,
+    name: str = "",
+    headline: str = "",
+    profile_url: str = "",
+) -> None:
+    """Store verified LinkedIn profile info in Redis for display in Setup and WhatsApp /status."""
+    ident = (identity_name or "bd-bot-1").strip() or "bd-bot-1"
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if not redis_url:
+        return
+    try:
+        client = redis.Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=1)
+        payload = {
+            "name": name.strip(),
+            "headline": headline.strip(),
+            "profile_url": profile_url.strip(),
+        }
+        client.set(f"bd_agent:linkedin:profile:{ident}", json.dumps(payload), ex=86400 * 30)
+    except Exception as exc:
+        logger.warning("Failed to store LinkedIn profile summary in Redis: %s", exc)
+
+
+def clear_connected_linkedin_profile(identity_name: Optional[str] = None) -> None:
+    """Delete cached LinkedIn profile summary when switching or disconnecting accounts."""
+    ident = (identity_name or get_active_identity_name()).strip() or "bd-bot-1"
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    if not redis_url:
+        return
+    try:
+        client = redis.Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=1)
+        client.delete(f"bd_agent:linkedin:profile:{ident}")
+    except Exception:
+        pass
+
+
+def ensure_post_studio_schema() -> None:
+    """Idempotently ensure post_drafts table and posts_sent column exist on live DBs."""
+    try:
+        with get_sync_session() as session:
+            session.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS post_drafts (
+                        id SERIAL PRIMARY KEY,
+                        source_channel TEXT NOT NULL DEFAULT 'web',
+                        user_prompt TEXT NOT NULL,
+                        pillar TEXT NOT NULL DEFAULT 'job_opening',
+                        goal TEXT NOT NULL DEFAULT 'comments',
+                        chosen_formula TEXT,
+                        hooks_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                        chosen_hook TEXT,
+                        ai_draft TEXT,
+                        draft_text TEXT,
+                        approved_text TEXT,
+                        judge_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        status TEXT NOT NULL DEFAULT 'planned',
+                        approved_at TIMESTAMPTZ,
+                        published_at TIMESTAMPTZ,
+                        published_url TEXT,
+                        error TEXT,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+            )
+            session.execute(
+                text(
+                    "ALTER TABLE account_health "
+                    "ADD COLUMN IF NOT EXISTS posts_sent INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+    except Exception as exc:
+        logger.warning("ensure_post_studio_schema skipped/failed: %s", exc)
+

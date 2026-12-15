@@ -22,6 +22,7 @@ celery_app = Celery(
         "app.tasks.actor",
         "app.tasks.notifier",
         "app.tasks.enrichment",
+        "app.tasks.publisher",
     ],
 )
 

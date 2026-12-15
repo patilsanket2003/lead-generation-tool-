@@ -96,11 +96,12 @@ class SearchesUpdateRequest(BaseModel):
 
 
 class GatesUpdateRequest(BaseModel):
-    """Request model for toggling scraping and outreach feature gates."""
+    """Request model for toggling scraping, outreach, and posting feature gates."""
 
     enable_linkedin_scraping: Optional[bool] = None
     enable_linkedin_actions: Optional[bool] = None
     enable_linkedin_connect: Optional[bool] = None
+    enable_linkedin_posting: Optional[bool] = None
 
 
 class LinkedInConnectRequest(BaseModel):
@@ -148,4 +149,71 @@ class LeadFinderRequest(BaseModel):
     company_names: list[str] = Field(default_factory=list)
     has_email: bool = True
     total_results: int = Field(default=10, ge=1, le=50)
+
+
+class PostPlanRequest(BaseModel):
+    """Brief submitted via Post Studio prompt box or Telegram command."""
+
+    prompt: str = Field(..., min_length=5, max_length=3000)
+    pillar: Literal["job_opening", "client_win", "hiring_insight", "custom"] = "job_opening"
+    goal: Literal["comments", "reposts", "likes", "saves"] = "comments"
+    target_chars: int = Field(default=950, ge=250, le=2800)
+    source_channel: Literal["web", "telegram", "whatsapp"] = "web"
+
+
+class PostDraftUpdateRequest(BaseModel):
+    """Update draft text or chosen hook before approval."""
+
+    draft_text: str = Field(..., min_length=10, max_length=3000)
+    chosen_hook: Optional[str] = None
+    chosen_formula: Optional[str] = None
+
+
+class PostApproveRequest(BaseModel):
+    """Human approval confirmation before publishing to LinkedIn."""
+
+    approved_text: Optional[str] = None
+    publish_now: bool = True
+
+
+class VoiceMemorySaveRequest(BaseModel):
+    """Save Voice Profile or Story Bank markdown inside Harness Memory."""
+
+    voice_profile: Optional[str] = None
+    story_bank: Optional[str] = None
+
+
+class RubricRuleDecisionRequest(BaseModel):
+    """Approve or reject a proposed Harness Memory rubric rule (e.g. P-001)."""
+
+    proposal_id: str = Field(..., min_length=2, max_length=20)
+    approve: bool = True
+
+
+class WhatsAppIncomingPayload(BaseModel):
+    """Incoming command payload forwarded from internal Baileys WhatsApp container."""
+
+    sender_phone: str = ""
+    remote_jid: str = ""
+    text: str = ""
+    from_me: bool = False
+
+
+class WhatsAppPairingRequest(BaseModel):
+    """Request an 8-digit WhatsApp pairing code for linking."""
+
+    phone: str = Field(..., min_length=8, max_length=20)
+
+
+class WhatsAppWhitelistRequest(BaseModel):
+    """Comma-separated allowed admin phone numbers for WhatsApp Bot commands."""
+
+    phones: str = ""
+
+
+class WhatsAppTestSendRequest(BaseModel):
+    """Send a quick test message from the WhatsApp Bot."""
+
+    phone: str = Field(..., min_length=8, max_length=20)
+    message: str = Field(..., min_length=1, max_length=2000)
 

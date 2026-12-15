@@ -2,6 +2,7 @@ daily_caps:
   comment: 10
   connect: 10
   dm: 10
+  post: 0
 
 # 14-day graduated warm-up schedule (day -> per-action daily max)
 warmup_schedule:
@@ -9,60 +10,75 @@ warmup_schedule:
     comment: 1
     connect: 1
     dm: 0
+    post: 1
   2:
     comment: 2
     connect: 1
     dm: 0
+    post: 1
   3:
     comment: 2
     connect: 2
     dm: 1
+    post: 1
   4:
     comment: 3
     connect: 2
     dm: 1
+    post: 1
   5:
     comment: 3
     connect: 3
     dm: 2
+    post: 1
   6:
     comment: 4
     connect: 3
     dm: 2
+    post: 1
   7:
     comment: 5
     connect: 4
     dm: 3
+    post: 1
   8:
     comment: 5
     connect: 5
     dm: 3
+    post: 1
   9:
     comment: 6
     connect: 5
     dm: 4
+    post: 1
   10:
     comment: 7
     connect: 6
     dm: 5
+    post: 1
   11:
     comment: 8
     connect: 7
     dm: 6
+    post: 2
   12:
     comment: 8
     connect: 8
     dm: 7
+    post: 2
   13:
     comment: 9
     connect: 9
     dm: 8
+    post: 2
   14:
     comment: 10
     connect: 10
     dm: 10
+    post: 2
 
 delays:
   between_actions_min_seconds: 60
   between_actions_max_seconds: 180
+  post_cooldown_minutes: 0
 

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import re
+from pathlib import Path
 from typing import Any, Optional
 
 import httpx
@@ -100,12 +102,16 @@ async def send_whatsapp_reply(
     *,
     phone: Optional[str] = None,
     jid: Optional[str] = None,
+    image_path: Optional[str] = None,
 ) -> bool:
     try:
-        await wa_proxy_post(
-            "/send",
-            {"phone": phone, "jid": jid, "message": text_body[:4000]},
-        )
+        payload: dict[str, Any] = {"phone": phone, "jid": jid, "message": text_body[:4000]}
+        if image_path:
+            p = Path(image_path)
+            if p.exists() and p.is_file():
+                payload["imageBase64"] = base64.b64encode(p.read_bytes()).decode("ascii")
+                payload["imageMime"] = "image/jpeg" if p.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
+        await wa_proxy_post("/send", payload)
         return True
     except Exception as exc:
         logger.warning("Failed sending WhatsApp bot reply: %s", exc)

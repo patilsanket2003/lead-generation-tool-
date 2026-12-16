@@ -61,6 +61,21 @@ _SUBMIT_POST_SELECTORS = [
     "button[aria-label='Post']:not([disabled]):not([aria-disabled='true'])",
 ]
 
+_MEDIA_BUTTON_SELECTORS = [
+    "button[aria-label='Media']",
+    "button[aria-label*='Add media' i]",
+    "button[aria-label*='Add a photo' i]",
+    "button[aria-label*='media' i]",
+    "div[role='dialog'] button[aria-label*='media' i]",
+]
+
+_MEDIA_DONE_SELECTORS = [
+    "button:not([disabled]):not([aria-disabled='true']):has-text('Next')",
+    "button:not([disabled]):not([aria-disabled='true']):has-text('Done')",
+    "button[aria-label='Next']:not([disabled])",
+    "button[aria-label='Done']:not([disabled])",
+]
+
 
 def _notify_sync(draft: dict[str, Any], message: str) -> None:
     """Send publish results/errors to Telegram and (for WhatsApp-originated or connected bot) WhatsApp."""
@@ -100,12 +115,7 @@ def _notify_sync(draft: dict[str, Any], message: str) -> None:
             except Exception:
                 pass
 
-        for phone in targets:
-            try:
-                httpx.post(f"{wa_url}/send", json={"phone": phone, "message": message[:4000]}, timeout=10.0)
-            except Exception:
-                pass
-
+        sent_any = False
         if draft.get("source_channel") == "whatsapp":
             redis_url = os.getenv("REDIS_URL", "").strip()
             if redis_url:
@@ -113,14 +123,27 @@ def _notify_sync(draft: dict[str, Any], message: str) -> None:
                     last_jid = redis.Redis.from_url(
                         redis_url, decode_responses=True, socket_connect_timeout=1
                     ).get("bd_agent:whatsapp:last_jid")
-                    if last_jid and not targets:
-                        httpx.post(
+                    if last_jid:
+                        resp = httpx.post(
                             f"{wa_url}/send",
                             json={"jid": last_jid, "message": message[:4000]},
                             timeout=10.0,
                         )
+                        if resp.status_code < 400:
+                            sent_any = True
                 except Exception:
                     pass
+
+        for phone in targets:
+            try:
+                resp = httpx.post(f"{wa_url}/send", json={"phone": phone, "message": message[:4000]}, timeout=10.0)
+                if resp.status_code < 400:
+                    sent_any = True
+            except Exception:
+                pass
+
+        if not sent_any:
+            logger.debug("No WhatsApp target accepted notification.")
     except Exception as exc:
         logger.debug("WhatsApp notification skipped: %s", exc)
 
@@ -180,13 +203,62 @@ async def _type_human_multiline(page: Any, editor: Any, full_text: str) -> None:
             await asyncio.sleep(random.uniform(0.18, 0.55) if line else random.uniform(0.35, 0.85))
 
 
+async def _attach_media_to_composer(page: Any, image_path: str) -> None:
+    """Upload the approved poster image inside LinkedIn's post composer."""
+    file_input = page.locator("div[role='dialog'] input[type='file'], input[type='file'][accept*='image']").first
+    attached = False
+
+    if await file_input.count() > 0:
+        await file_input.set_input_files(image_path)
+        attached = True
+    else:
+        for sel in _MEDIA_BUTTON_SELECTORS:
+            btn = page.locator(sel).locator("visible=true").first
+            if await btn.count() > 0:
+                try:
+                    async with page.expect_file_chooser(timeout=6000) as fc_info:
+                        await btn.click()
+                    fc = await fc_info.value
+                    await fc.set_files(image_path)
+                    attached = True
+                    break
+                except Exception:
+                    await asyncio.sleep(1.0)
+                    file_input = page.locator("input[type='file'][accept*='image'], input[type='file']").first
+                    if await file_input.count() > 0:
+                        await file_input.set_input_files(image_path)
+                        attached = True
+                        break
+
+    if not attached:
+        raise RuntimeError("Could not locate LinkedIn composer media upload input.")
+
+    # Wait for LinkedIn media preview modal Next / Done button to finish uploading & become enabled
+    deadline = time.monotonic() + 15.0
+    clicked_done = False
+    while time.monotonic() < deadline and not clicked_done:
+        for sel in _MEDIA_DONE_SELECTORS:
+            try:
+                done_btn = page.locator(sel).locator("visible=true").first
+                if await done_btn.count() > 0:
+                    await done_btn.click()
+                    await asyncio.sleep(random.uniform(1.4, 2.4))
+                    clicked_done = True
+                    break
+            except Exception:
+                continue
+        if not clicked_done:
+            await asyncio.sleep(0.6)
+
+
 async def _publish_text_via_browser(
     identity_name: str,
     draft_id: int,
     approved_text: str,
     redis_client: redis.Redis,
+    image_path: Optional[str] = None,
 ) -> str:
-    """Open feed, scroll like a human, open composer, type approved text, and click Post."""
+    """Open feed, scroll like a human, open composer, attach optional poster, type approved text, and click Post."""
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 
     async with StealthBrowser() as sb:
@@ -219,6 +291,9 @@ async def _publish_text_via_browser(
         await start_btn.click()
         await asyncio.sleep(random.uniform(1.4, 2.5))
 
+        if image_path:
+            await _attach_media_to_composer(page, image_path)
+
         editor, _ = await _find_cached_or_first(
             page, redis_client, "bd_agent:selector:post_editor", _EDITOR_SELECTORS, timeout_ms=15000
         )
@@ -240,15 +315,61 @@ async def _publish_text_via_browser(
             )
             await submit_btn.wait_for(state="visible", timeout=10000)
         await submit_btn.click()
-        await asyncio.sleep(4.5)
 
-        cur_url = (page.url or "").lower()
-        if any(tok in cur_url for tok in ("checkpoint", "challenge", "captcha")):
-            raise BlockDetected(
-                block_type="challenge_redirect",
-                platform="linkedin",
-                details={"url": cur_url, "draft_id": draft_id},
+        # Wait for LinkedIn to finish uploading the image & close the /sharing/compose modal (up to 45s)
+        submit_deadline = time.monotonic() + 45.0
+        submitted_ok = False
+        while time.monotonic() < submit_deadline:
+            await asyncio.sleep(1.2)
+            cur_url = (page.url or "").lower()
+            if any(tok in cur_url for tok in ("checkpoint", "challenge", "captcha")):
+                raise BlockDetected(
+                    block_type="challenge_redirect",
+                    platform="linkedin",
+                    details={"url": cur_url, "draft_id": draft_id},
+                )
+
+            # Check if LinkedIn rendered an inline rejection / error alert inside the composer
+            err_loc = page.locator(
+                "[role='alert'], .artdeco-toast-item--error, .share-creation-state__error"
+            ).locator("visible=true").first
+            if await err_loc.count() > 0:
+                err_txt = (await err_loc.inner_text()).strip()
+                if err_txt and any(
+                    tok in err_txt.lower()
+                    for tok in ("error", "failed", "wrong", "couldn't", "could not", "limit", "try again")
+                ):
+                    raise RuntimeError(f"LinkedIn rejected the post: {err_txt[:400]}")
+
+            editor_open = await page.locator(
+                "div.ProseMirror[contenteditable='true'], div[role='textbox'][contenteditable='true']"
+            ).locator("visible=true").count()
+            if "/sharing/compose" not in cur_url and editor_open == 0:
+                submitted_ok = True
+                break
+
+        if not submitted_ok:
+            fail_path = MEDIA_DIR / f"failed_{draft_id}.png"
+            try:
+                await page.screenshot(path=str(fail_path))
+            except Exception:
+                pass
+            raise RuntimeError(
+                "LinkedIn composer stayed open after clicking Post for 45s (media upload timed out before completing)."
             )
+
+        await asyncio.sleep(2.5)
+
+        # Check feed toast for an error or the direct "View post" permalink
+        post_link = f"https://www.linkedin.com/feed/ (draft #{draft_id})"
+        try:
+            view_link = page.locator("a[href*='/feed/update/']").first
+            if await view_link.count() > 0:
+                href = await view_link.get_attribute("href")
+                if href:
+                    post_link = href if href.startswith("http") else f"https://www.linkedin.com{href}"
+        except Exception:
+            pass
 
         proof_path = MEDIA_DIR / f"published_{draft_id}.png"
         try:
@@ -256,7 +377,7 @@ async def _publish_text_via_browser(
         except Exception:
             pass
 
-        return f"https://www.linkedin.com/feed/ (draft #{draft_id})"
+        return post_link
 
 
 def _assert_not_restricted(identity_name: str) -> None:
@@ -301,6 +422,31 @@ def publish_linkedin_post(draft_id: int) -> dict[str, Any]:
     if not approved_text:
         return {"status": "blocked_empty", "draft_id": draft_id}
 
+    image_path: Optional[str] = None
+    if draft.get("with_image"):
+        candidate_path = str(draft.get("image_path") or "").strip()
+        if not candidate_path or not Path(candidate_path).exists():
+            msg = "Blocked: draft requires an approved poster image, but image_path is missing."
+            with get_sync_session() as session:
+                session.execute(
+                    text("UPDATE post_drafts SET status = 'failed', error = :err, updated_at = NOW() WHERE id = :id"),
+                    {"id": draft_id, "err": msg},
+                )
+            write_audit_log_sync("ERROR", "publisher", msg, {"draft_id": draft_id})
+            _notify_sync(draft, f"❌ LinkedIn Post #{draft_id} was NOT uploaded:\nReason: {msg}")
+            return {"status": "blocked_missing_image", "draft_id": draft_id, "detail": msg}
+        if Path(candidate_path).stat().st_size > 5 * 1024 * 1024:
+            msg = "Blocked: poster image exceeds LinkedIn 5MB upload limit."
+            with get_sync_session() as session:
+                session.execute(
+                    text("UPDATE post_drafts SET status = 'failed', error = :err, updated_at = NOW() WHERE id = :id"),
+                    {"id": draft_id, "err": msg},
+                )
+            write_audit_log_sync("ERROR", "publisher", msg, {"draft_id": draft_id})
+            _notify_sync(draft, f"❌ LinkedIn Post #{draft_id} was NOT uploaded:\nReason: {msg}")
+            return {"status": "blocked_image_too_large", "draft_id": draft_id, "detail": msg}
+        image_path = candidate_path
+
     if not is_feature_enabled("ENABLE_LINKEDIN_POSTING", default=False):
         msg = "Safe Mode: ENABLE_LINKEDIN_POSTING=false — approved post parked safely without uploading."
         with get_sync_session() as session:
@@ -311,6 +457,7 @@ def publish_linkedin_post(draft_id: int) -> dict[str, Any]:
                 {"id": draft_id, "err": msg},
             )
         write_audit_log_sync("INFO", "publisher", msg, {"draft_id": draft_id})
+        _notify_sync(draft, f"⏸️ LinkedIn Post #{draft_id} was NOT uploaded:\nReason: {msg}")
         return {"status": "safe_mode", "draft_id": draft_id, "detail": msg}
 
     try:
@@ -335,7 +482,13 @@ def publish_linkedin_post(draft_id: int) -> dict[str, Any]:
 
     try:
         published_url = asyncio.run(
-            _publish_text_via_browser(identity_name, draft_id, approved_text, redis_client)
+            _publish_text_via_browser(
+                identity_name,
+                draft_id,
+                approved_text,
+                redis_client,
+                image_path=image_path,
+            )
         )
         _increment_account_health(identity_name, "posts_sent")
         with get_sync_session() as session:
@@ -346,12 +499,22 @@ def publish_linkedin_post(draft_id: int) -> dict[str, Any]:
                 ),
                 {"id": draft_id, "url": published_url},
             )
+            if draft.get("image_job_id"):
+                session.execute(
+                    text("UPDATE image_generation_jobs SET status = 'PUBLISHED', updated_at = NOW() WHERE id = :jid"),
+                    {"jid": int(draft["image_job_id"])},
+                )
         try:
             memory.add_gold(get_memory_root(), approved_text, source="published", post_id=f"post-{draft_id}")
         except Exception:
             pass
-        write_audit_log_sync("INFO", "publisher", f"Published LinkedIn post #{draft_id}", {"draft_id": draft_id})
-        _notify_sync(draft, f"✅ LinkedIn Post #{draft_id} is LIVE on LinkedIn!\n\n{approved_text[:300]}")
+        write_audit_log_sync("INFO", "publisher", f"Published LinkedIn post #{draft_id}", {"draft_id": draft_id, "url": published_url})
+        mode_lbl = "with branded poster" if image_path else "text-only"
+        _notify_sync(
+            draft,
+            f"✅ LinkedIn Post #{draft_id} uploaded ({mode_lbl})!\n"
+            f"Link: {published_url}\n\n{approved_text[:280]}",
+        )
         return {"status": "published", "draft_id": draft_id, "published_url": published_url}
 
     except BlockDetected as blk:
@@ -361,7 +524,10 @@ def publish_linkedin_post(draft_id: int) -> dict[str, Any]:
                 text("UPDATE post_drafts SET status = 'failed', error = :err, updated_at = NOW() WHERE id = :id"),
                 {"id": draft_id, "err": str(blk)},
             )
-        _notify_sync(draft, f"🚨 LinkedIn challenge/block detected during Post #{draft_id}. Automation paused.")
+        _notify_sync(
+            draft,
+            f"🚨 LinkedIn Post #{draft_id} was NOT uploaded.\nReason: LinkedIn security/challenge block ({blk}). Automation paused.",
+        )
         return {"status": "blocked_detected", "draft_id": draft_id, "detail": str(blk)}
 
     except Exception as exc:
@@ -372,6 +538,9 @@ def publish_linkedin_post(draft_id: int) -> dict[str, Any]:
                 {"id": draft_id, "err": err[:1000]},
             )
         write_audit_log_sync("ERROR", "publisher", f"Post #{draft_id} failed: {err}", {"draft_id": draft_id})
-        _notify_sync(draft, f"❌ LinkedIn Post #{draft_id} failed:\n{err[:300]}")
+        _notify_sync(
+            draft,
+            f"❌ LinkedIn Post #{draft_id} was NOT uploaded.\nReason: {err[:800]}",
+        )
         return {"status": "failed", "draft_id": draft_id, "detail": err}
 

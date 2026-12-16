@@ -23,7 +23,7 @@ const BACKEND_WEBHOOK_URL =
 const WHATSAPP_WEBHOOK_SECRET =
   process.env.WHATSAPP_WEBHOOK_SECRET || 'bd-agent-wa-secret';
 
-app.use(express.json());
+app.use(express.json({ limit: '15mb' }));
 
 let sock = null;
 let isReady = false;
@@ -307,9 +307,9 @@ app.post('/send', async (req, res) => {
   if (!isReady || !sock) {
     return res.status(503).json({ success: false, error: 'WhatsApp Bot is not connected yet.' });
   }
-  const { phone, jid: rawJid, message } = req.body || {};
-  if ((!phone && !rawJid) || !message) {
-    return res.status(400).json({ success: false, error: 'phone/jid and message are required.' });
+  const { phone, jid: rawJid, message, imageBase64, imageMime } = req.body || {};
+  if ((!phone && !rawJid) || (!message && !imageBase64)) {
+    return res.status(400).json({ success: false, error: 'phone/jid and message or imageBase64 are required.' });
   }
   let targetJid = rawJid;
   if (!targetJid) {
@@ -318,7 +318,17 @@ app.post('/send', async (req, res) => {
     targetJid = `${norm}@s.whatsapp.net`;
   }
   try {
-    const sent = await sock.sendMessage(targetJid, { text: String(message) });
+    let payload;
+    if (imageBase64) {
+      payload = {
+        image: Buffer.from(String(imageBase64), 'base64'),
+        mimetype: imageMime || 'image/png',
+        caption: String(message || ''),
+      };
+    } else {
+      payload = { text: String(message) };
+    }
+    const sent = await sock.sendMessage(targetJid, payload);
     rememberSentId(sent?.key?.id);
     res.json({ success: true, id: sent?.key?.id || null });
   } catch (err) {

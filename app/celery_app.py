@@ -23,6 +23,7 @@ celery_app = Celery(
         "app.tasks.notifier",
         "app.tasks.enrichment",
         "app.tasks.publisher",
+        "app.tasks.image_gen",
     ],
 )
 
@@ -32,6 +33,9 @@ celery_app.conf.update(
     result_serializer="json",
     timezone="UTC",
     enable_utc=True,
+    task_routes={
+        "app.tasks.image_gen.*": {"queue": "image_gen"},
+    },
     beat_schedule={
         "watch-for-posts-every-20m": {
             "task": "app.tasks.watcher.watch_for_posts",

@@ -5,6 +5,8 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+.venv_chatgpt/
+.chatgpt_session/
 .uv/
 warming_data/
 sessions/

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import hashlib
 import json
 import logging
 import os
@@ -13,9 +16,16 @@ import httpx
 from dotenv import load_dotenv
 from sqlalchemy import text
 
-from app.models import get_async_session, get_sync_session, write_audit_log_async
+from app.models import (
+    get_async_session,
+    get_sync_session,
+    is_feature_enabled,
+    write_audit_log_async,
+)
+from app.services.image_providers import get_active_image_provider, is_image_provider_enabled
 from app.services.llm_client import call_llm, load_prompt
 from skills_linkedin.lib import grounding, memory, voice_stats
+from skills_poster.poster_builder import build_art_prompt, build_poster_spec, choose_next_archetype
 
 load_dotenv()
 
@@ -252,14 +262,141 @@ async def run_qa_gate(draft_text: str, pillar: str = "job_opening", source_brief
     }
 
 
+async def _load_recent_archetypes(limit: int = 4) -> list[str]:
+    try:
+        async with get_async_session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT poster_spec_json->>'archetype' AS arch "
+                        "FROM post_drafts WHERE with_image = TRUE "
+                        "ORDER BY id DESC LIMIT :limit"
+                    ),
+                    {"limit": limit},
+                )
+            ).mappings().all()
+            return [str(r["arch"]).strip() for r in rows if r.get("arch")]
+    except Exception:
+        return []
+
+
+async def _extract_poster_inputs(prompt: str, pillar: str, draft_text: str) -> dict[str, Any]:
+    """Use poster_spec.md to extract factual poster fields and a role visual idea from the brief."""
+    try:
+        spec_prompt = load_prompt(
+            "poster_spec.md",
+            user_prompt=prompt.strip(),
+            pillar=pillar,
+            draft_text=draft_text[:1200],
+        )
+        raw = await call_llm(
+            spec_prompt,
+            temperature=0.2,
+            response_format={"type": "json_object"},
+            max_tokens=700,
+        )
+        parsed = _extract_json_obj(raw)
+        if isinstance(parsed, dict) and parsed.get("title"):
+            return parsed
+    except Exception as exc:
+        logger.warning("Poster spec LLM extraction fallback used: %s", exc)
+
+    words = [w for w in re.sub(r"[^A-Za-z0-9\s/-]", " ", prompt).split() if w]
+    fallback_title = " ".join(words[:4]).upper() or "WE ARE HIRING"
+    return {
+        "kicker": "WE ARE HIRING" if pillar == "job_opening" else "ZODIAC HR",
+        "title": fallback_title,
+        "tagline": "",
+        "details": [],
+        "apply": "",
+        "role_visual_idea": "an anonymous professional silhouette framed by dramatic editorial light",
+        "preferred_archetype": "ink_smoke",
+    }
+
+
+async def _enqueue_image_job_for_draft(
+    *,
+    draft_id: int,
+    user_prompt: str,
+    raw_spec: dict[str, Any],
+    archetype: str,
+    attempt: int = 1,
+) -> dict[str, Any]:
+    """Create an idempotent image_generation_jobs row and dispatch it to the isolated image_gen queue."""
+    poster_spec = build_poster_spec(raw_spec, archetype_key=archetype, draft_id=draft_id)
+    role_idea = str(raw_spec.get("role_visual_idea") or "").strip()
+    art_prompt = build_art_prompt(archetype, role_idea)
+    provider_name = get_active_image_provider()
+    snapshot = {
+        "brief": user_prompt.strip(),
+        "archetype": archetype,
+        "role_visual_idea": role_idea,
+        "art_prompt": art_prompt,
+        "raw_spec": raw_spec,
+        "poster_spec": poster_spec,
+    }
+    idem_source = f"draft:{draft_id}:v{attempt}:{archetype}:{art_prompt}"
+    idempotency_key = hashlib.sha256(idem_source.encode("utf-8")).hexdigest()
+
+    async with get_async_session() as session:
+        res = await session.execute(
+            text(
+                "INSERT INTO image_generation_jobs "
+                "(draft_id, job_type, prompt_version, provider_name, idempotency_key, status, input_snapshot) "
+                "VALUES (:draft_id, 'job_poster_bg', 'v1', :provider_name, :idem, 'QUEUED', CAST(:snap AS jsonb)) "
+                "ON CONFLICT (job_type, prompt_version, idempotency_key) DO NOTHING "
+                "RETURNING *"
+            ),
+            {
+                "draft_id": draft_id,
+                "provider_name": provider_name,
+                "idem": idempotency_key,
+                "snap": json.dumps(snapshot),
+            },
+        )
+        job_row = res.mappings().first()
+        if job_row is None:
+            existing = await session.execute(
+                text(
+                    "SELECT * FROM image_generation_jobs "
+                    "WHERE job_type = 'job_poster_bg' AND prompt_version = 'v1' AND idempotency_key = :idem"
+                ),
+                {"idem": idempotency_key},
+            )
+            job_row = existing.mappings().first()
+        job_dict = dict(job_row or {})
+        job_id = int(job_dict["id"])
+
+        await session.execute(
+            text(
+                "UPDATE post_drafts SET with_image = TRUE, image_job_id = :job_id, "
+                "image_status = 'queued', status = 'generating_image', "
+                "poster_spec_json = CAST(:spec AS jsonb), updated_at = NOW() "
+                "WHERE id = :draft_id"
+            ),
+            {
+                "draft_id": draft_id,
+                "job_id": job_id,
+                "spec": json.dumps(poster_spec),
+            },
+        )
+
+    from app.tasks.image_gen import generate_poster_for_draft
+
+    generate_poster_for_draft.apply_async(args=[draft_id, job_id], queue="image_gen")
+    return job_dict
+
+
 async def plan_and_humanize_post(
     prompt: str,
     pillar: str = "job_opening",
     goal: str = "comments",
     target_chars: int = 950,
     source_channel: str = "web",
+    with_image: Optional[bool] = None,
 ) -> dict[str, Any]:
-    """Generate hooks + HR post plan, scrub with Humanizer V3, QA-check, and save as awaiting_approval."""
+    """Generate hooks + HR post plan, scrub with Humanizer V3, QA-check, and optionally queue poster image."""
+    use_image = is_feature_enabled("ENABLE_POST_IMAGES", False) if with_image is None else bool(with_image)
     root = get_memory_root()
     rubric_str, memory_ctx, author_ctx = _format_memory_context(root)
     recent_hooks = _load_recent_hooks(limit=7)
@@ -314,17 +451,19 @@ async def plan_and_humanize_post(
     qa["hooks_distinct"] = distinct_ok
     qa["hook_overlap"] = worst_overlap
 
+    initial_status = "generating_image" if use_image else "awaiting_approval"
+    initial_image_status = "queued" if use_image else "none"
+
     async with get_async_session() as session:
         res = await session.execute(
             text(
                 "INSERT INTO post_drafts "
                 "(source_channel, user_prompt, pillar, goal, chosen_formula, hooks_json, chosen_hook, "
-                "ai_draft, draft_text, judge_json, status) "
+                "ai_draft, draft_text, judge_json, status, with_image, image_status) "
                 "VALUES (:source_channel, :user_prompt, :pillar, :goal, :chosen_formula, "
                 "CAST(:hooks_json AS jsonb), :chosen_hook, :ai_draft, :draft_text, "
-                "CAST(:judge_json AS jsonb), 'awaiting_approval') "
-                "RETURNING id, source_channel, user_prompt, pillar, goal, chosen_formula, hooks_json, "
-                "chosen_hook, ai_draft, draft_text, approved_text, judge_json, status, created_at, updated_at"
+                "CAST(:judge_json AS jsonb), :status, :with_image, :image_status) "
+                "RETURNING *"
             ),
             {
                 "source_channel": source_channel,
@@ -337,11 +476,83 @@ async def plan_and_humanize_post(
                 "ai_draft": scrubbed,
                 "draft_text": scrubbed,
                 "judge_json": json.dumps(qa),
+                "status": initial_status,
+                "with_image": use_image,
+                "image_status": initial_image_status,
             },
         )
         row = dict(res.mappings().first() or {})
 
+    if use_image and row.get("id"):
+        draft_id = int(row["id"])
+        if not is_image_provider_enabled():
+            async with get_async_session() as session:
+                await session.execute(
+                    text(
+                        "UPDATE post_drafts SET image_status = 'failed', status = 'awaiting_approval', "
+                        "error = :err, updated_at = NOW() WHERE id = :id"
+                    ),
+                    {"id": draft_id, "err": "Image provider is disabled (ENABLE_IMAGE_PROVIDER=false)."},
+                )
+            refreshed = await get_post_draft(draft_id)
+            return refreshed or _serialize_post_row(row)
+
+        raw_spec = await _extract_poster_inputs(prompt, resolved_pillar, scrubbed)
+        recent_arches = await _load_recent_archetypes(limit=4)
+        archetype = choose_next_archetype(raw_spec.get("preferred_archetype"), recent_arches)
+        await _enqueue_image_job_for_draft(
+            draft_id=draft_id,
+            user_prompt=prompt,
+            raw_spec=raw_spec,
+            archetype=archetype,
+            attempt=1,
+        )
+        refreshed = await get_post_draft(draft_id)
+        return refreshed or _serialize_post_row(row)
+
     return _serialize_post_row(row)
+
+
+async def regenerate_draft_image(draft_id: int) -> dict[str, Any]:
+    """Reject previous poster job for a draft and queue a fresh image generation attempt."""
+    row = await get_post_draft(draft_id)
+    if not row:
+        raise ValueError(f"Post draft #{draft_id} not found")
+    if row.get("status") in {"published", "publishing"}:
+        raise ValueError("Cannot regenerate image for an already-published post")
+
+    async with get_async_session() as session:
+        await session.execute(
+            text(
+                "UPDATE image_generation_jobs SET status = 'REJECTED', updated_at = NOW() "
+                "WHERE draft_id = :draft_id AND status NOT IN ('REJECTED', 'ARCHIVED', 'PUBLISHED')"
+            ),
+            {"draft_id": draft_id},
+        )
+        cnt_res = await session.execute(
+            text("SELECT COUNT(*) FROM image_generation_jobs WHERE draft_id = :draft_id"),
+            {"draft_id": draft_id},
+        )
+        attempt = int(cnt_res.scalar_one() or 0) + 1
+
+    raw_spec = await _extract_poster_inputs(
+        row["user_prompt"],
+        row.get("pillar") or "job_opening",
+        row.get("draft_text") or "",
+    )
+    prev_arch = (row.get("poster_spec_json") or {}).get("archetype")
+    recent_arches = [prev_arch] if prev_arch else await _load_recent_archetypes(limit=4)
+    archetype = choose_next_archetype(None, [str(a) for a in recent_arches if a])
+
+    await _enqueue_image_job_for_draft(
+        draft_id=draft_id,
+        user_prompt=row["user_prompt"],
+        raw_spec=raw_spec,
+        archetype=archetype,
+        attempt=attempt,
+    )
+    refreshed = await get_post_draft(draft_id)
+    return refreshed or row
 
 
 async def select_post_hook(draft_id: int, hook_index: int) -> dict[str, Any]:
@@ -539,5 +750,151 @@ def _serialize_post_row(row: dict[str, Any]) -> dict[str, Any]:
     for k in ("approved_at", "published_at", "created_at", "updated_at"):
         if row.get(k) is not None and hasattr(row[k], "isoformat"):
             row[k] = row[k].isoformat()
+    row["has_image"] = bool(row.get("image_path"))
     return row
+
+
+async def get_image_jobs_summary() -> dict[str, Any]:
+    """Return queue backlog, last generation timestamp, and recent image_generation_jobs."""
+    summary: dict[str, Any] = {
+        "queued_count": 0,
+        "running_count": 0,
+        "failed_count": 0,
+        "last_generated_at": None,
+        "recent_jobs": [],
+    }
+    try:
+        async with get_async_session() as session:
+            counts = (
+                await session.execute(
+                    text(
+                        "SELECT "
+                        "COUNT(*) FILTER (WHERE status = 'QUEUED') AS queued_cnt, "
+                        "COUNT(*) FILTER (WHERE status = 'RUNNING') AS running_cnt, "
+                        "COUNT(*) FILTER (WHERE status = 'FAILED') AS failed_cnt, "
+                        "MAX(updated_at) FILTER (WHERE status IN ('GENERATED', 'REVIEWING', 'PUBLISHED')) AS last_ok "
+                        "FROM image_generation_jobs"
+                    )
+                )
+            ).mappings().first()
+            if counts:
+                summary["queued_count"] = int(counts.get("queued_cnt") or 0)
+                summary["running_count"] = int(counts.get("running_cnt") or 0)
+                summary["failed_count"] = int(counts.get("failed_cnt") or 0)
+                if counts.get("last_ok") and hasattr(counts["last_ok"], "isoformat"):
+                    summary["last_generated_at"] = counts["last_ok"].isoformat()
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT id, draft_id, provider_name, status, error, created_at, updated_at "
+                        "FROM image_generation_jobs ORDER BY id DESC LIMIT 10"
+                    )
+                )
+            ).mappings().all()
+            recent = []
+            for r in rows:
+                d = dict(r)
+                for k in ("created_at", "updated_at"):
+                    if d.get(k) and hasattr(d[k], "isoformat"):
+                        d[k] = d[k].isoformat()
+                recent.append(d)
+            summary["recent_jobs"] = recent
+    except Exception:
+        pass
+    return summary
+
+
+def notify_draft_ready_sync(draft_id: int, image_error: Optional[str] = None) -> None:
+    """Synchronously send composed poster + caption preview to Telegram and WhatsApp from Celery."""
+    import redis as sync_redis
+
+    with get_sync_session() as session:
+        row = session.execute(text("SELECT * FROM post_drafts WHERE id = :id"), {"id": draft_id}).mappings().first()
+        if not row:
+            return
+        draft = _serialize_post_row(dict(row))
+
+    from app.services.command_router import format_draft_preview
+
+    tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    tg_chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    img_path = str(draft.get("image_path") or "").strip()
+    img_file = Path(img_path) if img_path else None
+    has_file = bool(img_file and img_file.exists() and img_file.is_file())
+
+    if tg_token and tg_chat:
+        try:
+            from app.services.telegram_bot import _post_approval_keyboard
+
+            preview_txt = format_draft_preview(draft, include_text_actions=False)
+            markup = _post_approval_keyboard(draft_id, with_image=True)
+            with httpx.Client(timeout=45.0) as client:
+                if has_file and img_file is not None:
+                    short_cap = preview_txt[:1000] if len(preview_txt) > 1000 else preview_txt
+                    data: dict[str, Any] = {"chat_id": tg_chat, "caption": short_cap}
+                    if len(preview_txt) <= 1000:
+                        data["reply_markup"] = json.dumps(markup)
+                    with img_file.open("rb") as fh:
+                        resp = client.post(
+                            f"https://api.telegram.org/bot{tg_token}/sendPhoto",
+                            data=data,
+                            files={"photo": (img_file.name, fh, "image/png")},
+                        )
+                    if resp.status_code >= 400 or len(preview_txt) > 1000:
+                        client.post(
+                            f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                            json={"chat_id": tg_chat, "text": preview_txt[:4000], "reply_markup": markup},
+                        )
+                else:
+                    note = f"⚠️ Poster generation failed for Draft #{draft_id}: {image_error or 'unknown error'}\n\n"
+                    client.post(
+                        f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                        json={"chat_id": tg_chat, "text": (note + preview_txt)[:4000], "reply_markup": markup},
+                    )
+        except Exception as exc:
+            logger.warning("Telegram poster-ready push failed: %s", exc)
+
+    if draft.get("source_channel") == "whatsapp":
+        try:
+            from app.services.whatsapp_bot import get_allowed_whatsapp_phones, whatsapp_base_url
+
+            wa_txt = format_draft_preview(draft, include_text_actions=True)
+            if image_error and not has_file:
+                wa_txt = f"⚠️ Poster generation failed: {image_error}\n\n" + wa_txt
+
+            wa_url = whatsapp_base_url()
+            base_payload: dict[str, Any] = {"message": wa_txt[:4000]}
+            if has_file and img_file is not None:
+                base_payload["imageBase64"] = base64.b64encode(img_file.read_bytes()).decode("ascii")
+                base_payload["imageMime"] = "image/jpeg" if img_file.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
+
+            last_jid = None
+            redis_url = os.getenv("REDIS_URL", "").strip()
+            if redis_url:
+                try:
+                    last_jid = sync_redis.Redis.from_url(
+                        redis_url, decode_responses=True, socket_connect_timeout=1
+                    ).get("bd_agent:whatsapp:last_jid")
+                except Exception:
+                    pass
+
+            sent_any = False
+            with httpx.Client(timeout=25.0) as client:
+                if last_jid:
+                    resp = client.post(f"{wa_url}/send", json={**base_payload, "jid": last_jid})
+                    if resp.status_code < 400:
+                        sent_any = True
+
+                for phone in get_allowed_whatsapp_phones():
+                    resp = client.post(f"{wa_url}/send", json={**base_payload, "phone": phone})
+                    if resp.status_code < 400:
+                        sent_any = True
+
+                if not sent_any:
+                    st = client.get(f"{wa_url}/status", timeout=8.0).json()
+                    conn = str(st.get("connected_phone") or "").strip()
+                    if conn:
+                        client.post(f"{wa_url}/send", json={**base_payload, "phone": conn})
+        except Exception as exc:
+            logger.warning("WhatsApp poster-ready push failed: %s", exc)
 

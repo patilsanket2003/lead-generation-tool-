@@ -96,12 +96,14 @@ class SearchesUpdateRequest(BaseModel):
 
 
 class GatesUpdateRequest(BaseModel):
-    """Request model for toggling scraping, outreach, and posting feature gates."""
+    """Request model for toggling scraping, outreach, posting, and image gates."""
 
     enable_linkedin_scraping: Optional[bool] = None
     enable_linkedin_actions: Optional[bool] = None
     enable_linkedin_connect: Optional[bool] = None
     enable_linkedin_posting: Optional[bool] = None
+    enable_post_images: Optional[bool] = None
+    enable_image_provider: Optional[bool] = None
 
 
 class LinkedInConnectRequest(BaseModel):
@@ -159,6 +161,33 @@ class PostPlanRequest(BaseModel):
     goal: Literal["comments", "reposts", "likes", "saves"] = "comments"
     target_chars: int = Field(default=950, ge=250, le=2800)
     source_channel: Literal["web", "telegram", "whatsapp"] = "web"
+    with_image: Optional[bool] = None
+
+
+class ChatGPTCookiesConnectRequest(BaseModel):
+    """Request model for importing dedicated ChatGPT browser session cookies."""
+
+    cookies_json: str = Field(..., min_length=2)
+
+
+class ChatGPTPasswordLoginRequest(BaseModel):
+    """Request model for signing into ChatGPT with email and password (never persisted)."""
+
+    email: str = Field(..., min_length=3)
+    password: str = Field(..., min_length=1)
+
+
+class ChatGPTVerifyCodeRequest(BaseModel):
+    """Request model for submitting an OpenAI email verification code."""
+
+    code: str = Field(..., min_length=3, max_length=20)
+
+
+class ImageProviderSwitchRequest(BaseModel):
+    """Request model for switching active image provider or enabling/disabling it."""
+
+    provider_name: Optional[Literal["chatgpt_browser", "gemini", "procedural"]] = None
+    enabled: Optional[bool] = None
 
 
 class PostDraftUpdateRequest(BaseModel):

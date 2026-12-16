@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from pathlib import Path
 from typing import Any, Optional
 
 import httpx
@@ -17,6 +18,8 @@ from app.services.command_router import (
     regenerate_draft,
     route_bot_command,
 )
+from app.services.image_providers import get_active_image_provider
+from app.services.post_studio import regenerate_draft_image
 
 load_dotenv()
 
@@ -62,18 +65,67 @@ async def send_reply(
     await _tg_api("sendMessage", payload)
 
 
-def _post_approval_keyboard(draft_id: int) -> dict[str, Any]:
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "✅ Approve & Post", "callback_data": f"post_approve:{draft_id}"},
-                {"text": "🔄 Regenerate", "callback_data": f"post_regen:{draft_id}"},
-            ],
-            [
-                {"text": "❌ Cancel", "callback_data": f"post_cancel:{draft_id}"},
-            ],
+async def send_photo_reply(
+    chat_id: str,
+    image_path: str,
+    caption: str,
+    reply_markup: Optional[dict[str, Any]] = None,
+) -> None:
+    """Send a composed poster PNG to Telegram; if caption exceeds 1024 chars, send full text right after."""
+    token, _ = _tg_creds()
+    if not token:
+        return
+    path_obj = Path(image_path)
+    if not path_obj.exists():
+        await send_reply(chat_id, caption, reply_markup=reply_markup)
+        return
+
+    import json as _json
+
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    short_cap = caption[:1000] if len(caption) > 1000 else caption
+    data: dict[str, Any] = {"chat_id": chat_id, "caption": short_cap}
+    if reply_markup and len(caption) <= 1000:
+        data["reply_markup"] = _json.dumps(reply_markup)
+
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            with path_obj.open("rb") as fh:
+                resp = await client.post(
+                    url,
+                    data=data,
+                    files={"photo": (path_obj.name, fh, "image/png")},
+                )
+            if resp.status_code >= 400:
+                logger.warning("Telegram sendPhoto HTTP %s: %s", resp.status_code, resp.text[:250])
+                await send_reply(chat_id, caption, reply_markup=reply_markup)
+                return
+    except Exception as exc:
+        logger.warning("Telegram sendPhoto error: %s", exc)
+        await send_reply(chat_id, caption, reply_markup=reply_markup)
+        return
+
+    if len(caption) > 1000:
+        await send_reply(chat_id, caption, reply_markup=reply_markup)
+
+
+def _post_approval_keyboard(draft_id: int, with_image: bool = False) -> dict[str, Any]:
+    rows = [
+        [
+            {"text": "✅ Approve & Post", "callback_data": f"post_approve:{draft_id}"},
+            {"text": "🔄 Regen Text", "callback_data": f"post_regen:{draft_id}"},
         ]
-    }
+    ]
+    if with_image:
+        rows.append(
+            [
+                {"text": "🖼 Regen Image", "callback_data": f"post_regen_img:{draft_id}"},
+                {"text": "❌ Cancel", "callback_data": f"post_cancel:{draft_id}"},
+            ]
+        )
+    else:
+        rows.append([{"text": "❌ Cancel", "callback_data": f"post_cancel:{draft_id}"}])
+    return {"inline_keyboard": rows}
 
 
 async def _handle_callback(chat_id: str, cb: dict[str, Any]) -> None:
@@ -91,17 +143,30 @@ async def _handle_callback(chat_id: str, cb: dict[str, Any]) -> None:
         await send_reply(chat_id, await approve_and_enqueue_draft(draft_id))
     elif action == "post_cancel":
         await send_reply(chat_id, await cancel_draft(draft_id))
+    elif action == "post_regen_img":
+        try:
+            await regenerate_draft_image(draft_id)
+            await send_reply(
+                chat_id,
+                f"Queued a fresh poster image for Draft #{draft_id} via {get_active_image_provider()}. "
+                "Preview will arrive shortly.",
+            )
+        except Exception as exc:
+            await send_reply(chat_id, f"Image regeneration failed: {exc}")
     elif action == "post_regen":
         await send_reply(chat_id, f"Planning a fresh variation for draft #{draft_id}...")
         try:
             msg_out, new_id = await regenerate_draft(
                 draft_id, source_channel="telegram", include_text_actions=False
             )
-            await send_reply(
-                chat_id,
-                msg_out,
-                reply_markup=_post_approval_keyboard(new_id) if new_id else None,
-            )
+            if new_id and "generating_image" in msg_out.lower():
+                await send_reply(chat_id, msg_out)
+            else:
+                await send_reply(
+                    chat_id,
+                    msg_out,
+                    reply_markup=_post_approval_keyboard(new_id) if new_id else None,
+                )
         except Exception as exc:
             await send_reply(chat_id, f"Regeneration failed: {exc}")
 

@@ -44,6 +44,9 @@ services:
       STEALTH_HEADLESS: ${STEALTH_HEADLESS:-true}
       WHATSAPP_SERVICE_URL: ${WHATSAPP_SERVICE_URL:-http://whatsapp:4000}
       WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:-bd-agent-wa-secret}
+      CHATGPT_WORKER_URL: ${CHATGPT_WORKER_URL:-http://chatgpt_worker:8100}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "8000:8000"
     depends_on:
@@ -115,9 +118,41 @@ services:
     volumes:
       - whatsapp_sessions:/app/.wa_auth
 
+  chatgpt_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.chatgpt
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://bd_agent:bd_agent@postgres:5432/bd_agent}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CHATGPT_WORKER_URL: ${CHATGPT_WORKER_URL:-http://127.0.0.1:8100}
+      CHATGPT_HEADLESS: ${CHATGPT_HEADLESS:-true}
+      CHATGPT_PROFILE_DIR: /app/.chatgpt_session
+      IMAGE_PROVIDER: ${IMAGE_PROVIDER:-chatgpt_browser}
+      IMAGE_ALLOW_PROCEDURAL_FALLBACK: ${IMAGE_ALLOW_PROCEDURAL_FALLBACK:-false}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - sessions_data:/app/.sessions
+      - chatgpt_profile:/app/.chatgpt_session
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS \"${CHATGPT_WORKER_URL:-http://127.0.0.1:8100}/health\" >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
 volumes:
   postgres_data:
   redis_data:
   sessions_data:
   whatsapp_sessions:
+  chatgpt_profile:
 

@@ -25,6 +25,7 @@ RUN pip install --upgrade pip && \
         apscheduler \
         pyyaml \
         numpy \
+        pillow \
         psycopg2-binary \
         agentic-stealth-browser
 

@@ -19,10 +19,12 @@ from app.models import (
     set_feature_flag,
     write_audit_log_async,
 )
+from app.services.image_providers import get_active_image_provider, is_image_provider_enabled
 from app.services.post_studio import (
     approve_post_draft,
     get_post_draft,
     plan_and_humanize_post,
+    regenerate_draft_image,
     update_post_draft,
 )
 from app.tasks.enrichment import find_b2b_leads
@@ -49,6 +51,11 @@ def format_draft_preview(draft: dict[str, Any], include_text_actions: bool = Fal
         f"Post Draft #{draft['id']} ({draft.get('pillar', 'job_opening')}, {draft.get('chosen_formula', '')})",
         f"Status: {draft.get('status')} | Chars: {qa.get('char_count', len(draft.get('draft_text') or ''))}",
     ]
+    if draft.get("with_image"):
+        img_st = draft.get("image_status") or "none"
+        arch = (draft.get("poster_spec_json") or {}).get("archetype") or ""
+        arch_part = f" ({arch})" if arch else ""
+        lines.append(f"Poster Image: {img_st}{arch_part}")
     if blockers:
         lines.append("Blockers: " + "; ".join(blockers))
     if warnings:
@@ -63,6 +70,8 @@ def format_draft_preview(draft: dict[str, Any], include_text_actions: bool = Fal
         did = draft["id"]
         lines.append("Reply with:")
         lines.append(f"• /approve {did} — Approve & Publish on LinkedIn")
+        if draft.get("with_image"):
+            lines.append(f"• /regen-image {did} — Regenerate poster image")
         lines.append(f"• /regen {did} — Generate a fresh variation")
         lines.append(f"• /edit {did} <full text> — Edit text")
         lines.append(f"• /cancel {did} — Discard")
@@ -111,6 +120,8 @@ async def build_status_message() -> str:
         f"• LinkedIn Session: {'Connected' if cookie_ok else 'Missing cookies'}\n"
         f"{profile_line}"
         f"• Posting Gate: {'ON' if is_feature_enabled('ENABLE_LINKEDIN_POSTING', False) else 'OFF (Safe Mode)'}\n"
+        f"• Post Images Gate: {'ON (Poster)' if is_feature_enabled('ENABLE_POST_IMAGES', False) else 'OFF (Text Only)'} "
+        f"[provider: {get_active_image_provider()}, {'enabled' if is_image_provider_enabled() else 'paused'}]\n"
         f"• Outreach Gate: {'ON' if is_feature_enabled('ENABLE_LINKEDIN_ACTIONS', False) else 'OFF (Safe Mode)'}\n"
         f"• Scraping Gate: {'ON' if is_feature_enabled('ENABLE_LINKEDIN_SCRAPING', False) else 'OFF'}\n"
         f"• Today: {counts['posts_sent']} posts | {counts['comments_sent']} comments | "
@@ -121,6 +132,20 @@ async def build_status_message() -> str:
 
 async def approve_and_enqueue_draft(draft_id: int) -> str:
     """Approve a draft in Postgres + Harness Memory and queue upload if Posting Gate is ON."""
+    existing = await get_post_draft(draft_id)
+    if not existing:
+        return f"Cannot approve draft #{draft_id}: Post draft #{draft_id} not found"
+    if existing.get("with_image"):
+        img_st = existing.get("image_status")
+        img_path = str(existing.get("image_path") or "").strip()
+        if existing.get("status") == "generating_image" or img_st in {"queued", "generating"}:
+            return f"Draft #{draft_id} poster image is still generating. Wait for preview before approving."
+        if img_st != "ready" or not img_path or not Path(img_path).exists():
+            return (
+                f"Cannot approve draft #{draft_id}: poster image is missing/failed ({img_st}). "
+                f"Run /regen-image {draft_id} first."
+            )
+
     try:
         approved = await approve_post_draft(draft_id)
     except ValueError as exc:
@@ -168,6 +193,12 @@ async def regenerate_draft(
         goal=old.get("goal") or "comments",
         source_channel=source_channel,
     )
+    if new_draft.get("status") == "generating_image":
+        return (
+            f"Draft #{new_draft['id']} planned! Generating your Zodiac branded poster via "
+            f"{get_active_image_provider()} — preview will arrive shortly.",
+            None,
+        )
     return format_draft_preview(new_draft, include_text_actions=include_text_actions), new_draft["id"]
 
 
@@ -187,7 +218,7 @@ async def route_bot_command(
     if text_in.startswith("!"):
         normalized = "/" + text_in[1:]
     elif not text_in.startswith("/") and re.match(
-        r"^(?:approve|edit|regen|cancel|post|find|contacts|status|pause|resume|help|start)(?=\s|$)",
+        r"^(?:approve|edit|regen-image|regen|cancel|post|images|find|contacts|status|pause|resume|help|start)(?=\s|$)",
         text_in,
         re.IGNORECASE,
     ):
@@ -202,7 +233,9 @@ async def route_bot_command(
         await respond(
             "Zodiac LinkedIn Automation Bot Commands:\n"
             "• /post <job or post brief> — Plan, humanize & preview a LinkedIn post\n"
+            "• /images on | off — Toggle poster image generation for all posts\n"
             "• /approve <id> — Approve & queue humanoid LinkedIn upload\n"
+            "• /regen-image <id> — Regenerate poster image for a draft\n"
             "• /regen <id> — Generate a fresh variation\n"
             "• /edit <id> <new text> — Update draft text before approving\n"
             "• /cancel <id> — Cancel draft\n"
@@ -259,6 +292,45 @@ async def route_bot_command(
         await respond(await cancel_draft(int(arg)), None)
         return
 
+    if lower.startswith("/images"):
+        arg = normalized[len("/images") :].strip().lower()
+        if arg in {"on", "true", "1", "yes"}:
+            set_feature_flag("ENABLE_POST_IMAGES", True)
+            await respond(
+                f"Post Images Gate is now ON (provider: {get_active_image_provider()}). "
+                "Every /post request will now generate a Zodiac branded poster.",
+                None,
+            )
+            return
+        if arg in {"off", "false", "0", "no"}:
+            set_feature_flag("ENABLE_POST_IMAGES", False)
+            await respond("Post Images Gate is now OFF (Text Only mode).", None)
+            return
+        cur = is_feature_enabled("ENABLE_POST_IMAGES", False)
+        await respond(
+            f"Post Images Gate is currently {'ON (Poster)' if cur else 'OFF (Text Only)'}.\n"
+            "Usage: /images on | /images off",
+            None,
+        )
+        return
+
+    if lower.startswith("/regen-image"):
+        arg = normalized[len("/regen-image") :].strip()
+        if not arg.isdigit():
+            await respond("Usage: /regen-image <draft_id>", None)
+            return
+        did = int(arg)
+        try:
+            await regenerate_draft_image(did)
+            await respond(
+                f"Queued a fresh poster image for Draft #{did} via {get_active_image_provider()}. "
+                "Preview will arrive as soon as it finishes.",
+                None,
+            )
+        except Exception as exc:
+            await respond(f"Image regeneration failed: {exc}", None)
+        return
+
     if lower.startswith("/regen"):
         arg = normalized[len("/regen") :].strip()
         if not arg.isdigit():
@@ -307,15 +379,28 @@ async def route_bot_command(
         )
         return
 
-    await respond("Planning & humanizing your LinkedIn post (Harness Memory + QA gate)...", None)
+    use_images = is_feature_enabled("ENABLE_POST_IMAGES", False)
+    await respond(
+        "Planning & humanizing your LinkedIn post (with branded poster generation)..."
+        if use_images
+        else "Planning & humanizing your LinkedIn post (Harness Memory + QA gate)...",
+        None,
+    )
     try:
         draft = await plan_and_humanize_post(
             prompt=brief, pillar="job_opening", goal="comments", source_channel=channel
         )
-        await respond(
-            format_draft_preview(draft, include_text_actions=include_text_actions),
-            draft["id"],
-        )
+        if draft.get("status") == "generating_image":
+            await respond(
+                f"Draft #{draft['id']} caption is ready! Generating your Zodiac branded poster via "
+                f"{get_active_image_provider()} — your image + text preview will arrive shortly.",
+                None,
+            )
+        else:
+            await respond(
+                format_draft_preview(draft, include_text_actions=include_text_actions),
+                draft["id"],
+            )
     except Exception as exc:
         await respond(f"Failed planning post: {exc}", None)
 

@@ -1,0 +1,19 @@
+.git
+.venv
+.venv_chatgpt
+.chatgpt_session
+.sessions
+.wa_auth
+.env
+.env.*
+!.env.example
+__pycache__
+*.pyc
+.pytest_cache
+node_modules
+whatsapp/node_modules
+* 2
+* 2.*
+*.log
+*.DS_Store
+

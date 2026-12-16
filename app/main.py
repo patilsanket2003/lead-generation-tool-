@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
+import httpx
 import redis.asyncio as aioredis
 import yaml
 from dotenv import load_dotenv
@@ -34,10 +35,14 @@ from app.models import (
 )
 from app.models.schemas import (
     ApifyWebhookPayload,
+    ChatGPTCookiesConnectRequest,
+    ChatGPTPasswordLoginRequest,
+    ChatGPTVerifyCodeRequest,
     ClientPlacementCreate,
     DraftUpdateRequest,
     GatesUpdateRequest,
     HealthResponse,
+    ImageProviderSwitchRequest,
     LeadFinderRequest,
     LinkedInConnectRequest,
     LinkedInPasswordLoginRequest,
@@ -69,12 +74,21 @@ from app.services.data_export import (
     fetch_contacts_dataset,
     fetch_leads_dataset,
 )
+from app.services.image_providers import (
+    get_active_image_provider,
+    get_image_rate_status,
+    is_image_provider_enabled,
+    set_active_image_provider,
+)
 from app.services.post_studio import (
     approve_post_draft,
     decide_rubric_proposal,
+    get_image_jobs_summary,
     get_memory_snapshot,
+    get_post_draft,
     list_post_drafts,
     plan_and_humanize_post,
+    regenerate_draft_image,
     save_voice_and_story,
     select_post_hook,
     update_post_draft,
@@ -528,6 +542,8 @@ async def get_state() -> dict[str, Any]:
     except Exception:
         post_memory = {"active_rules": [], "pending_proposals": [], "gold_posts": [], "voice_profile": "", "story_bank": ""}
 
+    image_jobs_summary = await get_image_jobs_summary()
+
     return {
         "health": {
             "database": "connected" if db_connected else "disconnected",
@@ -538,6 +554,9 @@ async def get_state() -> dict[str, Any]:
             "enable_linkedin_actions": is_feature_enabled("ENABLE_LINKEDIN_ACTIONS", False),
             "enable_linkedin_connect": is_feature_enabled("ENABLE_LINKEDIN_CONNECT", False),
             "enable_linkedin_posting": is_feature_enabled("ENABLE_LINKEDIN_POSTING", False),
+            "enable_post_images": is_feature_enabled("ENABLE_POST_IMAGES", False),
+            "enable_image_provider": is_image_provider_enabled(),
+            "image_provider": get_active_image_provider(),
             "identity_name": identity_name,
             "proxy_configured": bool(os.getenv("PROXY_URL", "").strip()),
             "apify_configured": bool(os.getenv("APIFY_TOKEN", "").strip()),
@@ -572,6 +591,10 @@ async def get_state() -> dict[str, Any]:
         "audit_log": audit_log,
         "post_drafts": post_drafts,
         "post_memory": post_memory,
+        "image_status": {
+            "rate": get_image_rate_status(),
+            "jobs": image_jobs_summary,
+        },
     }
 
 
@@ -745,15 +768,29 @@ async def update_gates(payload: GatesUpdateRequest) -> dict[str, Any]:
                 "ENABLE_LINKEDIN_POSTING",
                 "true" if payload.enable_linkedin_posting else "false",
             )
+        if payload.enable_post_images is not None:
+            set_feature_flag("ENABLE_POST_IMAGES", payload.enable_post_images)
+            _upsert_env_key(
+                "ENABLE_POST_IMAGES",
+                "true" if payload.enable_post_images else "false",
+            )
+        if payload.enable_image_provider is not None:
+            set_feature_flag("ENABLE_IMAGE_PROVIDER", payload.enable_image_provider)
+            _upsert_env_key(
+                "ENABLE_IMAGE_PROVIDER",
+                "true" if payload.enable_image_provider else "false",
+            )
 
         scraping = is_feature_enabled("ENABLE_LINKEDIN_SCRAPING", False)
         actions = is_feature_enabled("ENABLE_LINKEDIN_ACTIONS", False)
         connect = is_feature_enabled("ENABLE_LINKEDIN_CONNECT", False)
         posting = is_feature_enabled("ENABLE_LINKEDIN_POSTING", False)
+        post_images = is_feature_enabled("ENABLE_POST_IMAGES", False)
+        image_provider_on = is_image_provider_enabled()
         await write_audit_log_async(
             "INFO",
             "api",
-            f"Updated feature gates: scraping={scraping}, actions={actions}, connect={connect}, posting={posting}",
+            f"Updated feature gates: scraping={scraping}, actions={actions}, connect={connect}, posting={posting}, post_images={post_images}",
         )
         return {
             "status": "ok",
@@ -761,6 +798,8 @@ async def update_gates(payload: GatesUpdateRequest) -> dict[str, Any]:
             "enable_linkedin_actions": actions,
             "enable_linkedin_connect": connect,
             "enable_linkedin_posting": posting,
+            "enable_post_images": post_images,
+            "enable_image_provider": image_provider_on,
         }
     except Exception as exc:
         await write_audit_log_async("ERROR", "api", f"Gate update failed: {exc}")
@@ -1386,6 +1425,7 @@ async def api_plan_social_post(payload: PostPlanRequest) -> dict[str, Any]:
             goal=payload.goal,
             target_chars=payload.target_chars,
             source_channel=payload.source_channel,
+            with_image=payload.with_image,
         )
         return {"status": "ok", "draft": draft}
     except Exception as exc:
@@ -1417,9 +1457,48 @@ async def api_update_social_post(draft_id: int, payload: PostDraftUpdateRequest)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@app.get("/api/social-posts/{draft_id}/image")
+async def api_get_social_post_image(draft_id: int) -> FileResponse:
+    """Serve the composed candidate poster PNG/JPG for a Post Studio draft."""
+    draft = await get_post_draft(draft_id)
+    if not draft or not draft.get("image_path"):
+        raise HTTPException(status_code=404, detail="Poster image not found for this draft")
+    img_path = Path(str(draft["image_path"]))
+    if not img_path.exists() or not img_path.is_file():
+        raise HTTPException(status_code=404, detail="Poster image file missing on disk")
+    media_type = "image/jpeg" if img_path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
+    return FileResponse(path=str(img_path), media_type=media_type)
+
+
+@app.post("/api/social-posts/{draft_id}/regen-image")
+async def api_regen_social_post_image(draft_id: int) -> dict[str, Any]:
+    """Reject prior poster candidate and enqueue a fresh image generation job."""
+    try:
+        draft = await regenerate_draft_image(draft_id)
+        return {"status": "queued", "draft": draft}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.post("/api/social-posts/{draft_id}/approve")
 async def api_approve_social_post(draft_id: int, payload: Optional[PostApproveRequest] = None) -> dict[str, Any]:
     """Require explicit human approval, update Harness Memory, and enqueue humanoid publish if enabled."""
+    existing = await get_post_draft(draft_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Post draft #{draft_id} not found")
+    if existing.get("with_image"):
+        img_st = existing.get("image_status")
+        img_path = str(existing.get("image_path") or "").strip()
+        if existing.get("status") == "generating_image" or img_st in {"queued", "generating"}:
+            raise HTTPException(status_code=409, detail="Poster image is still generating. Please wait for preview.")
+        if img_st != "ready" or not img_path or not Path(img_path).exists():
+            raise HTTPException(
+                status_code=400,
+                detail="Poster image failed or is missing. Click Regen Image before approving.",
+            )
+
     try:
         override = payload.approved_text if payload else None
         publish_now = payload.publish_now if payload else True
@@ -1474,6 +1553,141 @@ async def api_decide_rubric_rule(payload: RubricRuleDecisionRequest) -> dict[str
         return decide_rubric_proposal(payload.proposal_id, payload.approve)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _chatgpt_worker_url() -> str:
+    return os.getenv("CHATGPT_WORKER_URL", "http://chatgpt_worker:8100").strip().rstrip("/")
+
+
+@app.get("/api/chatgpt/status")
+async def api_chatgpt_status() -> dict[str, Any]:
+    """Return ChatGPT worker daemon health, image rate budget, and recent job summary."""
+    worker_health: dict[str, Any] = {"ok": False, "browser_alive": False, "session_state": "unreachable"}
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(f"{_chatgpt_worker_url()}/health")
+            if resp.status_code < 500:
+                worker_health = resp.json()
+    except Exception as exc:
+        worker_health["last_error"] = str(exc)
+
+    return {
+        "worker": worker_health,
+        "rate": get_image_rate_status(),
+        "jobs": await get_image_jobs_summary(),
+    }
+
+
+@app.post("/api/chatgpt/check")
+async def api_chatgpt_check() -> dict[str, Any]:
+    try:
+        async with httpx.AsyncClient(timeout=40.0) as client:
+            resp = await client.post(f"{_chatgpt_worker_url()}/session/check")
+            resp.raise_for_status()
+            return resp.json()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"ChatGPT worker check failed: {exc}") from exc
+
+
+@app.post("/api/chatgpt/connect")
+async def api_chatgpt_connect(payload: ChatGPTCookiesConnectRequest) -> dict[str, Any]:
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(
+                f"{_chatgpt_worker_url()}/session/cookies",
+                json={"cookies_json": payload.cookies_json},
+            )
+            data = resp.json() if resp.content else {}
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=resp.status_code, detail=data.get("detail") or "Cookie import failed")
+            return data
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"ChatGPT worker connect failed: {exc}") from exc
+
+
+@app.post("/api/chatgpt/reset")
+async def api_chatgpt_reset() -> dict[str, Any]:
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(f"{_chatgpt_worker_url()}/session/reset")
+            resp.raise_for_status()
+            return resp.json()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"ChatGPT worker reset failed: {exc}") from exc
+
+
+@app.post("/api/chatgpt/open-browser")
+async def api_chatgpt_open_browser() -> dict[str, Any]:
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(f"{_chatgpt_worker_url()}/session/open")
+            resp.raise_for_status()
+            return resp.json()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not open ChatGPT browser window: {exc}") from exc
+
+
+@app.post("/api/chatgpt/login")
+async def api_chatgpt_login(payload: ChatGPTPasswordLoginRequest) -> dict[str, Any]:
+    try:
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            resp = await client.post(
+                f"{_chatgpt_worker_url()}/session/login",
+                json={"email": payload.email, "password": payload.password},
+            )
+            data = resp.json() if resp.content else {}
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=resp.status_code, detail=data.get("detail") or "ChatGPT sign-in failed")
+            return data
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"ChatGPT login failed: {exc}") from exc
+
+
+@app.post("/api/chatgpt/login-code")
+async def api_chatgpt_login_code(payload: ChatGPTVerifyCodeRequest) -> dict[str, Any]:
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{_chatgpt_worker_url()}/session/login-code",
+                json={"code": payload.code},
+            )
+            data = resp.json() if resp.content else {}
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=resp.status_code, detail=data.get("detail") or "Verification failed")
+            return data
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"ChatGPT code verification failed: {exc}") from exc
+
+
+@app.post("/api/image-provider")
+async def api_switch_image_provider(payload: ImageProviderSwitchRequest) -> dict[str, Any]:
+    """Switch active image provider or trigger rollback kill-switch without code deployment."""
+    if payload.provider_name is not None:
+        set_active_image_provider(payload.provider_name)
+        _upsert_env_key("IMAGE_PROVIDER", payload.provider_name)
+    if payload.enabled is not None:
+        set_feature_flag("ENABLE_IMAGE_PROVIDER", payload.enabled)
+        _upsert_env_key("ENABLE_IMAGE_PROVIDER", "true" if payload.enabled else "false")
+        if not payload.enabled:
+            async with get_async_session() as session:
+                await session.execute(
+                    text(
+                        "UPDATE image_generation_jobs SET status = 'ARCHIVED', "
+                        "error = 'Provider disabled via rollback switch', updated_at = NOW() "
+                        "WHERE status IN ('QUEUED', 'RUNNING')"
+                    )
+                )
+    return {
+        "status": "ok",
+        "provider_name": get_active_image_provider(),
+        "provider_enabled": is_image_provider_enabled(),
+    }
 
 
 @app.get("/api/whatsapp/status")
@@ -2152,6 +2366,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <p class="section-sub">Plan daily LinkedIn job &amp; hiring posts from a prompt (or Telegram <code>/post</code>), scrub AI tells, and publish only on your approval.</p>
         </div>
         <div class="row">
+          <button id="btn-image-gate" class="btn sec" onclick="toggleImageGate()">Post Images: OFF (Text Only)</button>
           <button id="btn-posting-gate" class="btn sec" onclick="togglePostingGate()">Posting: OFF (Safe Mode)</button>
           <button class="btn sec sm" onclick="refreshState()">Refresh</button>
         </div>
@@ -2463,6 +2678,67 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             </div>
           </div>
         </div>
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>4. ChatGPT Image Worker (Zero-API Poster Artwork)</h2>
+              <p class="hint" style="margin-bottom:0;">Sign in once &mdash; your password is never stored, only your isolated ChatGPT session.</p>
+            </div>
+            <span id="cgpt-badge" class="status-pill status-neutral">Checking Worker...</span>
+          </div>
+
+          <div class="row" style="margin-bottom: 10px;">
+            <button type="button" class="btn sec sm" onclick="checkChatGPTSession()">Test ChatGPT Session</button>
+            <button type="button" class="btn sm" onclick="toggleChatGPTReconnect()">Connect / Switch Account</button>
+            <button type="button" class="btn danger sm" onclick="disconnectChatGPT()">Disconnect</button>
+            <select id="cgpt-provider-select" class="sel" onchange="switchImageProvider(this.value)">
+              <option value="chatgpt_browser">chatgpt_browser (Free Web Session)</option>
+              <option value="gemini">gemini (GEMINI_API_KEY)</option>
+              <option value="procedural">procedural (Offline Fallback)</option>
+            </select>
+            <button id="btn-cgpt-kill" type="button" class="btn sec sm" onclick="toggleImageProvider()">Provider: ON</button>
+          </div>
+          <div id="cgpt-status-detail" class="hint" style="margin: 0 0 10px;">Loading ChatGPT worker health &amp; quota...</div>
+
+          <div id="cgpt-reconnect-box" class="hidden" style="padding-top: 12px; border-top: 1px solid var(--border);">
+            <div id="cgpt-pw-box">
+              <div class="grid-2">
+                <div>
+                  <label for="cgpt-email">ChatGPT Email</label>
+                  <input id="cgpt-email" type="email" placeholder="you@company.com" />
+                </div>
+                <div>
+                  <label for="cgpt-pass">ChatGPT Password</label>
+                  <input id="cgpt-pass" type="password" placeholder="Your ChatGPT password" />
+                </div>
+              </div>
+              <div class="row" style="margin-bottom: 8px;">
+                <button type="button" class="btn sm" onclick="loginChatGPTWithPassword()">Sign In to ChatGPT</button>
+                <button type="button" class="btn sec sm" onclick="openChatGPTBrowserWindow()">Open Chrome Window</button>
+                <button type="button" class="btn sec sm" onclick="toggleChatGPTCookieMode()">Use cookies instead</button>
+              </div>
+            </div>
+
+            <div id="cgpt-pin-box" class="hidden" style="margin-top: 10px; padding: 12px; background: var(--soft); border-radius: 8px; border: 1px solid var(--border);">
+              <label for="cgpt-code">Enter the verification code OpenAI sent to your email</label>
+              <div class="row">
+                <input id="cgpt-code" type="text" placeholder="6-digit code" style="max-width: 180px;" />
+                <button type="button" class="btn sm" onclick="submitChatGPTCode()">Verify Code</button>
+              </div>
+            </div>
+
+            <div id="cgpt-cookie-box" class="hidden" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+              <label for="cgpt-cookies-input">Import ChatGPT Cookies (JSON array or DevTools rows)</label>
+              <textarea id="cgpt-cookies-input" style="min-height: 82px; margin-bottom: 8px;" placeholder='Paste Cookie-Editor JSON array or DevTools cookie rows...'></textarea>
+              <div class="row">
+                <button type="button" class="btn sm" onclick="connectChatGPTCookies()">Save &amp; Verify Cookies</button>
+                <button type="button" class="btn sec sm" onclick="toggleChatGPTCookieMode()">Back to Email Sign-In</button>
+              </div>
+            </div>
+
+            <div id="cgpt-login-msg" class="hint" style="margin-top: 8px;"></div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -2518,6 +2794,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
       });
       if (tab === 'data') renderDataSheet();
+      if (tab === 'setup') { refreshWaBot(); refreshChatGPTStatus(); }
     }
 
     function setFilter(f) {
@@ -2650,6 +2927,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           postGateBtn.textContent = postingOn ? 'Posting: ON' : 'Posting: OFF (Safe Mode)';
           postGateBtn.className = postingOn ? 'btn warn' : 'btn sec';
         }
+        const imagesOn = Boolean(s.flags.enable_post_images);
+        const imgGateBtn = document.getElementById('btn-image-gate');
+        if (imgGateBtn) {
+          imgGateBtn.textContent = imagesOn ? 'Post Images: ON (Poster)' : 'Post Images: OFF (Text Only)';
+          imgGateBtn.className = imagesOn ? 'btn' : 'btn sec';
+        }
+        const provSel = document.getElementById('cgpt-provider-select');
+        if (provSel && s.flags.image_provider) provSel.value = s.flags.image_provider;
+        const provKill = document.getElementById('btn-cgpt-kill');
+        if (provKill) {
+          const pOn = Boolean(s.flags.enable_image_provider);
+          provKill.textContent = pOn ? 'Provider: ON' : 'Provider: PAUSED';
+          provKill.className = pOn ? 'btn sec sm' : 'btn warn sm';
+        }
+        if (s.image_status) renderImageWorkerStatus(s.image_status);
         const capEl = document.getElementById('ps-daily-cap');
         if (capEl && s.rate_limits && s.rate_limits.post !== undefined) {
           capEl.textContent = Number(s.rate_limits.post) > 0 ? `${s.rate_limits.post}/day` : 'Unlimited';
@@ -3208,6 +3500,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function postStatusBadge(st) {
       if (st === 'published') return '<span class="status-pill status-ok">Published</span>';
       if (st === 'approved' || st === 'publishing') return `<span class="status-pill status-ok">${esc(st)}</span>`;
+      if (st === 'generating_image') return '<span class="status-pill status-warn">Generating Poster...</span>';
       if (st === 'awaiting_approval') return '<span class="status-pill status-warn">Awaiting Approval</span>';
       if (st === 'failed') return '<span class="status-pill status-err">Failed</span>';
       return `<span class="status-pill status-neutral">${esc(st)}</span>`;
@@ -3228,15 +3521,44 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             const warnings = qa.warnings || [];
             const dec = qa.decider || null;
             const locked = d.status === 'published' || d.status === 'publishing';
+            const withImg = Boolean(d.with_image);
+            const imgReady = withImg && d.image_status === 'ready' && Boolean(d.image_path);
+            const imgGenerating = withImg && (d.status === 'generating_image' || d.image_status === 'queued' || d.image_status === 'generating');
+            const imgBlocked = withImg && !imgReady;
+            const arch = (d.poster_spec_json && d.poster_spec_json.archetype) ? d.poster_spec_json.archetype : '';
             return `
               <div class="lead">
                 <div class="lead-head">
                   <div>
-                    <div class="lead-name">Post #${d.id} &mdash; ${esc(d.pillar || 'job_opening')} <span class="hint" style="display:inline;">(${esc(d.source_channel || 'web')} &bull; ${esc(d.chosen_formula || '')})</span></div>
+                    <div class="lead-name">Post #${d.id} &mdash; ${esc(d.pillar || 'job_opening')} <span class="hint" style="display:inline;">(${esc(d.source_channel || 'web')} &bull; ${esc(d.chosen_formula || '')}${withImg ? ' &bull; Poster' + (arch ? ': ' + esc(arch) : '') : ''})</span></div>
                     <div class="lead-role">Brief: ${esc((d.user_prompt || '').slice(0, 140))}</div>
                   </div>
                   ${postStatusBadge(d.status)}
                 </div>
+
+                ${withImg ? `
+                  <div class="draft-box" style="margin-bottom: 10px;">
+                    <div class="row" style="justify-content: space-between; margin-bottom: 6px;">
+                      <strong style="font-size: 12.5px;">Zodiac Branded Job Poster (${esc(d.image_status || 'none')})</strong>
+                      ${!locked ? `<button type="button" class="btn sec sm" onclick="regenSocialImage(${d.id})">Regen Image</button>` : ''}
+                    </div>
+                    ${imgReady ? `
+                      <div style="display:flex; gap:14px; align-items:flex-start; flex-wrap:wrap;">
+                        <a href="/api/social-posts/${d.id}/image?v=${encodeURIComponent(d.updated_at || '')}" target="_blank">
+                          <img src="/api/social-posts/${d.id}/image?v=${encodeURIComponent(d.updated_at || '')}" alt="Poster preview #${d.id}" style="max-width: 240px; border-radius: 8px; border: 1px solid var(--border);" />
+                        </a>
+                        <div class="hint" style="margin:0; flex:1; min-width:180px;">
+                          Composed at 1080&times;1350 with Zodiac logo.<br/>
+                          Click image to inspect full-size before approving.
+                        </div>
+                      </div>
+                    ` : imgGenerating ? `
+                      <div class="hint" style="margin:0;">ChatGPT worker is generating artwork &amp; composing your Zodiac poster. Refreshing automatically...</div>
+                    ` : `
+                      <div style="color: var(--err-text); font-size: 12px;">Poster image not ready (${esc(d.image_status || 'failed')}). Click <strong>Regen Image</strong> before approving.</div>
+                    `}
+                  </div>
+                ` : ''}
 
                 ${hooks.length > 1 && !locked ? `
                   <div style="margin-bottom: 10px;">
@@ -3265,8 +3587,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
                 <div class="row">
                   ${!locked ? `<button type="button" class="btn sec sm" onclick="saveSocialDraft(${d.id})">Save Edits</button>` : ''}
-                  ${!locked && d.status !== 'cancelled' ? `<button type="button" class="btn sm" onclick="approveAndPublishPost(${d.id})">Approve &amp; Publish on LinkedIn</button>` : ''}
-                  ${d.status === 'awaiting_approval' ? `<button type="button" class="btn sec sm" onclick="cancelSocialDraft(${d.id})">Cancel</button>` : ''}
+                  ${!locked && d.status !== 'cancelled' ? `<button type="button" class="btn sm" ${imgBlocked ? 'disabled title="Wait for poster image or click Regen Image"' : ''} onclick="approveAndPublishPost(${d.id})">Approve &amp; Publish on LinkedIn</button>` : ''}
+                  ${d.status === 'awaiting_approval' || d.status === 'generating_image' ? `<button type="button" class="btn sec sm" onclick="cancelSocialDraft(${d.id})">Cancel</button>` : ''}
                 </div>
               </div>
             `;
@@ -3322,6 +3644,188 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       try {
         await api('/api/settings/gates', { method: 'POST', body: JSON.stringify({ enable_linkedin_posting: next }) });
         notify(next ? 'Posting gate ON — approved posts will publish to LinkedIn.' : 'Posting Safe Mode ON — posts stay parked after approval.');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function toggleImageGate() {
+      if (!state) return;
+      const next = !state.flags.enable_post_images;
+      try {
+        await api('/api/settings/gates', { method: 'POST', body: JSON.stringify({ enable_post_images: next }) });
+        notify(next ? 'Post Images ON — every new post will generate a Zodiac branded poster.' : 'Post Images OFF — text-only LinkedIn posts.');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function regenSocialImage(draftId) {
+      try {
+        await api(`/api/social-posts/${draftId}/regen-image`, { method: 'POST' });
+        notify(`Queued fresh poster generation for Post #${draftId}...`);
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    function renderImageWorkerStatus(imgStatus) {
+      const rate = imgStatus.rate || {};
+      const jobs = imgStatus.jobs || {};
+      const el = document.getElementById('cgpt-status-detail');
+      if (el) {
+        const lastOk = jobs.last_generated_at ? jobs.last_generated_at.slice(0, 16).replace('T', ' ') : 'never';
+        el.innerHTML =
+          `Provider: <strong>${esc(rate.provider_name || 'chatgpt_browser')}</strong> &bull; ` +
+          `Hourly: ${rate.hourly_used || 0}/${rate.hourly_limit || 10} &bull; ` +
+          `Daily: ${rate.daily_used || 0}/${rate.daily_limit || 40}<br/>` +
+          `Queue: ${jobs.queued_count || 0} queued, ${jobs.running_count || 0} running, ${jobs.failed_count || 0} failed &bull; Last OK: ${esc(lastOk)}`;
+      }
+    }
+
+    async function refreshChatGPTStatus() {
+      const badge = document.getElementById('cgpt-badge');
+      try {
+        const res = await api('/api/chatgpt/status');
+        const w = res.worker || {};
+        if (badge) {
+          badge.textContent = w.ok ? `Worker Ready (${w.session_state || 'ok'})` : `Worker: ${w.session_state || 'offline'}`;
+          badge.className = 'status-pill ' + (w.ok ? 'status-ok' : 'status-warn');
+        }
+        renderImageWorkerStatus(res);
+      } catch (e) {
+        if (badge) { badge.textContent = 'Worker Unreachable'; badge.className = 'status-pill status-err'; }
+      }
+    }
+
+    async function checkChatGPTSession() {
+      notify('Checking ChatGPT browser session...');
+      try {
+        const res = await api('/api/chatgpt/check', { method: 'POST' });
+        notify(`ChatGPT session state: ${res.session_state || (res.ok ? 'authenticated' : 'login_required')}`);
+        await refreshChatGPTStatus();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    function toggleChatGPTReconnect() {
+      const box = document.getElementById('cgpt-reconnect-box');
+      if (box) box.classList.toggle('hidden');
+    }
+
+    function toggleChatGPTCookieMode() {
+      const pw = document.getElementById('cgpt-pw-box');
+      const ck = document.getElementById('cgpt-cookie-box');
+      if (pw && ck) {
+        pw.classList.toggle('hidden');
+        ck.classList.toggle('hidden');
+      }
+    }
+
+    async function openChatGPTBrowserWindow() {
+      const msg = document.getElementById('cgpt-login-msg');
+      if (msg) msg.textContent = 'Opening ChatGPT in the isolated Chrome window...';
+      try {
+        const res = await api('/api/chatgpt/open-browser', { method: 'POST' });
+        if (msg) msg.textContent = `Browser window opened (state: ${res.session_state || 'ready'}). Sign in there, then click Test ChatGPT Session.`;
+        await refreshChatGPTStatus();
+      } catch (e) {
+        if (msg) msg.textContent = 'Error: ' + e.message;
+        notify('Error: ' + e.message);
+      }
+    }
+
+    async function loginChatGPTWithPassword() {
+      const email = (document.getElementById('cgpt-email').value || '').trim();
+      const password = document.getElementById('cgpt-pass').value || '';
+      const msg = document.getElementById('cgpt-login-msg');
+      if (!email || !password) { notify('Enter ChatGPT email and password first.'); return; }
+      if (msg) msg.textContent = 'Signing into ChatGPT (credentials are never saved)...';
+      try {
+        const res = await api('/api/chatgpt/login', {
+          method: 'POST',
+          body: JSON.stringify({ email, password }),
+        });
+        document.getElementById('cgpt-pass').value = '';
+        if (res.status === 'connected') {
+          if (msg) msg.textContent = res.detail || 'Signed into ChatGPT!';
+          document.getElementById('cgpt-pin-box').classList.add('hidden');
+          document.getElementById('cgpt-reconnect-box').classList.add('hidden');
+          notify(res.detail || 'Signed into ChatGPT!');
+          await refreshChatGPTStatus();
+        } else if (res.status === 'needs_code') {
+          if (msg) msg.textContent = res.detail || 'Enter the email verification code below.';
+          document.getElementById('cgpt-pin-box').classList.remove('hidden');
+          notify('Verification code sent to your email.');
+        } else {
+          if (msg) msg.textContent = res.detail || 'Complete sign-in in the Chrome window, then click Test ChatGPT Session.';
+          notify(res.detail || 'Check the Chrome window.');
+        }
+      } catch (e) {
+        if (msg) msg.textContent = 'Login failed: ' + e.message;
+        notify('Login failed: ' + e.message);
+      }
+    }
+
+    async function submitChatGPTCode() {
+      const code = (document.getElementById('cgpt-code').value || '').trim();
+      const msg = document.getElementById('cgpt-login-msg');
+      if (!code) { notify('Enter the verification code.'); return; }
+      if (msg) msg.textContent = 'Verifying code...';
+      try {
+        const res = await api('/api/chatgpt/login-code', {
+          method: 'POST',
+          body: JSON.stringify({ code }),
+        });
+        document.getElementById('cgpt-code').value = '';
+        if (res.status === 'connected') {
+          document.getElementById('cgpt-pin-box').classList.add('hidden');
+          document.getElementById('cgpt-reconnect-box').classList.add('hidden');
+          if (msg) msg.textContent = res.detail || 'Signed into ChatGPT!';
+          notify(res.detail || 'Signed into ChatGPT!');
+          await refreshChatGPTStatus();
+        } else {
+          if (msg) msg.textContent = res.detail || 'Complete sign-in in Chrome, then Test ChatGPT Session.';
+        }
+      } catch (e) {
+        if (msg) msg.textContent = 'Verification failed: ' + e.message;
+        notify('Verification failed: ' + e.message);
+      }
+    }
+
+    async function disconnectChatGPT() {
+      const msg = document.getElementById('cgpt-login-msg');
+      try {
+        await api('/api/chatgpt/reset', { method: 'POST' });
+        document.getElementById('cgpt-reconnect-box').classList.remove('hidden');
+        if (msg) msg.textContent = 'Cleared ChatGPT session. Sign in below.';
+        notify('ChatGPT account disconnected.');
+        await refreshChatGPTStatus();
+      } catch (e) { notify('Error disconnecting: ' + e.message); }
+    }
+
+    async function connectChatGPTCookies() {
+      const el = document.getElementById('cgpt-cookies-input');
+      const raw = (el ? el.value : '').trim();
+      if (!raw) { notify('Paste your chatgpt.com cookies JSON first.'); return; }
+      try {
+        const res = await api('/api/chatgpt/connect', { method: 'POST', body: JSON.stringify({ cookies_json: raw }) });
+        if (el) el.value = '';
+        notify(`Imported ${res.imported_count || 0} cookies. Session: ${res.session_state || 'checked'}`);
+        await refreshChatGPTStatus();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function toggleImageProvider() {
+      if (!state) return;
+      const next = !state.flags.enable_image_provider;
+      try {
+        await api('/api/image-provider', { method: 'POST', body: JSON.stringify({ enabled: next }) });
+        notify(next ? 'Image provider enabled.' : 'Image provider paused & queued jobs archived (rollback mode).');
+        await refreshState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function switchImageProvider(providerName) {
+      try {
+        await api('/api/image-provider', { method: 'POST', body: JSON.stringify({ provider_name: providerName }) });
+        notify(`Switched image provider to ${providerName}.`);
         await refreshState();
       } catch (e) { notify('Error: ' + e.message); }
     }
@@ -3505,8 +4009,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     syncThemeToggleLabel();
     refreshState();
     refreshWaBot();
+    refreshChatGPTStatus();
     setInterval(refreshState, 8000);
-    setInterval(() => { if (activeTab === 'setup') refreshWaBot(); }, 4000);
+    setInterval(() => { if (activeTab === 'setup') { refreshWaBot(); refreshChatGPTStatus(); } }, 4000);
   </script>
 </body>
 </html>

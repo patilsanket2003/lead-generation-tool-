@@ -25,6 +25,7 @@ celery_app = Celery(
         "app.tasks.publisher",
         "app.tasks.image_gen",
         "app.tasks.free_lab",
+        "app.tasks.mail_watcher",
     ],
 )
 
@@ -38,6 +39,10 @@ celery_app.conf.update(
         "app.tasks.image_gen.*": {"queue": "image_gen"},
     },
     beat_schedule={
+        "poll-jd-inbox-every-2m": {
+            "task": "app.tasks.mail_watcher.poll_jd_inbox",
+            "schedule": crontab(minute="*/2"),
+        },
         "watch-for-posts-every-20m": {
             "task": "app.tasks.watcher.watch_for_posts",
             "schedule": crontab(minute="*/20"),

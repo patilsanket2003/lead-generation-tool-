@@ -31,7 +31,7 @@ RUN pip install --upgrade pip && \
 
 RUN playwright install --with-deps chromium
 
-RUN pip install --no-cache-dir openpyxl fpdf2
+RUN pip install --no-cache-dir openpyxl fpdf2 pypdf python-docx
 
 COPY . /app
 RUN chmod +x /app/start.sh

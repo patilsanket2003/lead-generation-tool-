@@ -421,6 +421,11 @@ def ensure_post_studio_schema() -> None:
             session.execute(
                 text("CREATE INDEX IF NOT EXISTS idx_analyses_priority ON analyses (priority)")
             )
+            migration_005 = Path(__file__).resolve().parent.parent.parent / "db" / "migrations" / "005_jd_mail_and_rbac.sql"
+            if migration_005.exists():
+                raw_005 = migration_005.read_text(encoding="utf-8")
+                for stmt in [s.strip() for s in raw_005.split(";") if s.strip()]:
+                    session.execute(text(stmt))
     except Exception as exc:
         logger.warning("ensure_post_studio_schema skipped/failed: %s", exc)
 

@@ -396,13 +396,113 @@ def _assert_not_restricted(identity_name: str) -> None:
             )
 
 
+def _update_publication_row(
+    publication_id: Optional[int],
+    draft_id: int,
+    identity_name: str,
+    *,
+    status: str,
+    published_url: Optional[str] = None,
+    used_text_fallback: Optional[bool] = None,
+    error: Optional[str] = None,
+) -> None:
+    """Keep post_publications and linked jd_emails synchronized with publish outcomes."""
+    with get_sync_session() as session:
+        if publication_id is not None:
+            session.execute(
+                text(
+                    "UPDATE post_publications SET "
+                    "status = :st, "
+                    "published_url = COALESCE(:url, published_url), "
+                    "used_text_fallback = COALESCE(:fb, used_text_fallback), "
+                    "error = :err, "
+                    "published_at = CASE WHEN :st = 'published' THEN COALESCE(published_at, NOW()) ELSE published_at END, "
+                    "updated_at = NOW() "
+                    "WHERE id = :pid"
+                ),
+                {
+                    "pid": publication_id,
+                    "st": status,
+                    "url": published_url,
+                    "fb": used_text_fallback,
+                    "err": error[:1000] if error else None,
+                },
+            )
+        else:
+            existing = session.execute(
+                text(
+                    "SELECT id FROM post_publications WHERE draft_id = :did AND target_identity = :ident"
+                ),
+                {"did": draft_id, "ident": identity_name},
+            ).mappings().first()
+            if existing:
+                session.execute(
+                    text(
+                        "UPDATE post_publications SET "
+                        "status = :st, "
+                        "published_url = COALESCE(:url, published_url), "
+                        "used_text_fallback = COALESCE(:fb, used_text_fallback), "
+                        "error = :err, "
+                        "published_at = CASE WHEN :st = 'published' THEN COALESCE(published_at, NOW()) ELSE published_at END, "
+                        "updated_at = NOW() "
+                        "WHERE id = :pid"
+                    ),
+                    {
+                        "pid": int(existing["id"]),
+                        "st": status,
+                        "url": published_url,
+                        "fb": used_text_fallback,
+                        "err": error[:1000] if error else None,
+                    },
+                )
+            else:
+                session.execute(
+                    text(
+                        "INSERT INTO post_publications "
+                        "(draft_id, target_identity, status, published_url, used_text_fallback, error, published_at) "
+                        "VALUES (:did, :ident, :st, :url, COALESCE(:fb, FALSE), :err, "
+                        "CASE WHEN :st = 'published' THEN NOW() ELSE NULL END)"
+                    ),
+                    {
+                        "did": draft_id,
+                        "ident": identity_name,
+                        "st": status,
+                        "url": published_url,
+                        "fb": used_text_fallback,
+                        "err": error[:1000] if error else None,
+                    },
+                )
+
+        if status == "published":
+            is_fb = bool(used_text_fallback)
+            session.execute(
+                text(
+                    "UPDATE jd_emails SET pipeline_status = :pstat, error = NULL, processed_at = NOW() "
+                    "WHERE draft_id = :did AND pipeline_status != 'posted'"
+                ),
+                {"did": draft_id, "pstat": "posted_text_fallback" if is_fb else "posted"},
+            )
+        elif status == "failed":
+            session.execute(
+                text(
+                    "UPDATE jd_emails SET pipeline_status = 'failed', error = :err, processed_at = NOW() "
+                    "WHERE draft_id = :did AND pipeline_status NOT IN ('posted', 'posted_text_fallback')"
+                ),
+                {"did": draft_id, "err": (error or "Publish failed")[:500]},
+            )
+
+
 @celery_app.task(
     name="app.tasks.publisher.publish_linkedin_post",
     autoretry_for=(),
 )
-def publish_linkedin_post(draft_id: int) -> dict[str, Any]:
-    """Publish an explicitly human-approved LinkedIn text post via StealthBrowser."""
-    identity_name = get_active_identity_name()
+def publish_linkedin_post(
+    draft_id: int,
+    target_identity: Optional[str] = None,
+    publication_id: Optional[int] = None,
+) -> dict[str, Any]:
+    """Publish an approved canonical LinkedIn post to a specific identity with text-only fallback."""
+    identity_name = (target_identity or "").strip() or get_active_identity_name()
 
     with get_sync_session() as session:
         draft = session.execute(
@@ -413,52 +513,73 @@ def publish_linkedin_post(draft_id: int) -> dict[str, Any]:
             return {"status": "not_found", "draft_id": draft_id}
         draft = dict(draft)
 
-    if draft.get("status") not in {"approved", "failed"} or not draft.get("approved_at"):
-        msg = "Blocked: post must be explicitly approved by a human before publishing."
-        write_audit_log_sync("WARNING", "publisher", msg, {"draft_id": draft_id})
+    if draft.get("status") not in {"approved", "publishing", "published", "failed"} or not draft.get("approved_at"):
+        msg = "Blocked: post must be explicitly approved before publishing."
+        write_audit_log_sync("WARNING", "publisher", msg, {"draft_id": draft_id, "identity": identity_name})
         return {"status": "blocked_unapproved", "draft_id": draft_id, "detail": msg}
 
     approved_text = str(draft.get("approved_text") or "").strip()
     if not approved_text:
         return {"status": "blocked_empty", "draft_id": draft_id}
 
+    allow_fallback = bool(draft.get("allow_text_fallback", True))
+    used_text_fallback = str(draft.get("image_status") or "") == "fallback_text"
     image_path: Optional[str] = None
     if draft.get("with_image"):
         candidate_path = str(draft.get("image_path") or "").strip()
         if not candidate_path or not Path(candidate_path).exists():
-            msg = "Blocked: draft requires an approved poster image, but image_path is missing."
-            with get_sync_session() as session:
-                session.execute(
-                    text("UPDATE post_drafts SET status = 'failed', error = :err, updated_at = NOW() WHERE id = :id"),
-                    {"id": draft_id, "err": msg},
-                )
-            write_audit_log_sync("ERROR", "publisher", msg, {"draft_id": draft_id})
-            _notify_sync(draft, f"❌ LinkedIn Post #{draft_id} was NOT uploaded:\nReason: {msg}")
-            return {"status": "blocked_missing_image", "draft_id": draft_id, "detail": msg}
-        if Path(candidate_path).stat().st_size > 5 * 1024 * 1024:
-            msg = "Blocked: poster image exceeds LinkedIn 5MB upload limit."
-            with get_sync_session() as session:
-                session.execute(
-                    text("UPDATE post_drafts SET status = 'failed', error = :err, updated_at = NOW() WHERE id = :id"),
-                    {"id": draft_id, "err": msg},
-                )
-            write_audit_log_sync("ERROR", "publisher", msg, {"draft_id": draft_id})
-            _notify_sync(draft, f"❌ LinkedIn Post #{draft_id} was NOT uploaded:\nReason: {msg}")
-            return {"status": "blocked_image_too_large", "draft_id": draft_id, "detail": msg}
-        image_path = candidate_path
+            if allow_fallback:
+                used_text_fallback = True
+                logger.warning("Draft #%s missing poster image; falling back to text-only upload.", draft_id)
+            else:
+                msg = "Blocked: draft requires an approved poster image, but image_path is missing."
+                with get_sync_session() as session:
+                    session.execute(
+                        text("UPDATE post_drafts SET status = 'failed', error = :err, updated_at = NOW() WHERE id = :id"),
+                        {"id": draft_id, "err": msg},
+                    )
+                _update_publication_row(publication_id, draft_id, identity_name, status="failed", error=msg)
+                write_audit_log_sync("ERROR", "publisher", msg, {"draft_id": draft_id})
+                _notify_sync(draft, f"❌ LinkedIn Post #{draft_id} was NOT uploaded:\nReason: {msg}")
+                return {"status": "blocked_missing_image", "draft_id": draft_id, "detail": msg}
+        elif Path(candidate_path).stat().st_size > 5 * 1024 * 1024:
+            if allow_fallback:
+                used_text_fallback = True
+                logger.warning("Draft #%s poster image >5MB; falling back to text-only upload.", draft_id)
+            else:
+                msg = "Blocked: poster image exceeds LinkedIn 5MB upload limit."
+                with get_sync_session() as session:
+                    session.execute(
+                        text("UPDATE post_drafts SET status = 'failed', error = :err, updated_at = NOW() WHERE id = :id"),
+                        {"id": draft_id, "err": msg},
+                    )
+                _update_publication_row(publication_id, draft_id, identity_name, status="failed", error=msg)
+                write_audit_log_sync("ERROR", "publisher", msg, {"draft_id": draft_id})
+                _notify_sync(draft, f"❌ LinkedIn Post #{draft_id} was NOT uploaded:\nReason: {msg}")
+                return {"status": "blocked_image_too_large", "draft_id": draft_id, "detail": msg}
+        else:
+            image_path = candidate_path
 
     if not is_feature_enabled("ENABLE_LINKEDIN_POSTING", default=False):
         msg = "Safe Mode: ENABLE_LINKEDIN_POSTING=false — approved post parked safely without uploading."
         with get_sync_session() as session:
             session.execute(
                 text(
-                    "UPDATE post_drafts SET error = :err, updated_at = NOW() WHERE id = :id"
+                    "UPDATE post_drafts SET error = :err, updated_at = NOW() WHERE id = :id AND status != 'published'"
                 ),
                 {"id": draft_id, "err": msg},
             )
-        write_audit_log_sync("INFO", "publisher", msg, {"draft_id": draft_id})
-        _notify_sync(draft, f"⏸️ LinkedIn Post #{draft_id} was NOT uploaded:\nReason: {msg}")
-        return {"status": "safe_mode", "draft_id": draft_id, "detail": msg}
+        _update_publication_row(publication_id, draft_id, identity_name, status="queued", error=msg)
+        write_audit_log_sync("INFO", "publisher", msg, {"draft_id": draft_id, "identity": identity_name})
+        _notify_sync(draft, f"⏸️ LinkedIn Post #{draft_id} ({identity_name}) was NOT uploaded:\nReason: {msg}")
+        return {"status": "safe_mode", "draft_id": draft_id, "identity": identity_name, "detail": msg}
+
+    cookie_file = PROJECT_ROOT / ".sessions" / f"{identity_name}.cookies.json"
+    if not cookie_file.exists():
+        msg = f"LinkedIn account '{identity_name}' is not connected (missing session cookie)."
+        _update_publication_row(publication_id, draft_id, identity_name, status="skipped_disconnected", error=msg)
+        write_audit_log_sync("WARNING", "publisher", msg, {"draft_id": draft_id, "identity": identity_name})
+        return {"status": "skipped_disconnected", "draft_id": draft_id, "identity": identity_name, "detail": msg}
 
     try:
         _assert_not_restricted(identity_name)
@@ -467,39 +588,73 @@ def publish_linkedin_post(draft_id: int) -> dict[str, Any]:
         err = str(guard_exc)
         with get_sync_session() as session:
             session.execute(
-                text("UPDATE post_drafts SET status = 'failed', error = :err, updated_at = NOW() WHERE id = :id"),
+                text("UPDATE post_drafts SET status = 'failed', error = :err, updated_at = NOW() WHERE id = :id AND status != 'published'"),
                 {"id": draft_id, "err": err},
             )
-        write_audit_log_sync("WARNING", "publisher", f"Post #{draft_id} blocked by safety guard: {err}")
-        _notify_sync(draft, f"⚠️ LinkedIn Post #{draft_id} was paused by safety guard:\n{err}")
+        _update_publication_row(publication_id, draft_id, identity_name, status="failed", error=err)
+        write_audit_log_sync("WARNING", "publisher", f"Post #{draft_id} ({identity_name}) blocked by safety guard: {err}")
+        _notify_sync(draft, f"⚠️ LinkedIn Post #{draft_id} ({identity_name}) was paused by safety guard:\n{err}")
         return {"status": "blocked_guard", "draft_id": draft_id, "detail": err}
 
     with get_sync_session() as session:
         session.execute(
-            text("UPDATE post_drafts SET status = 'publishing', error = NULL, updated_at = NOW() WHERE id = :id"),
+            text("UPDATE post_drafts SET status = 'publishing', error = NULL, updated_at = NOW() WHERE id = :id AND status != 'published'"),
             {"id": draft_id},
         )
+    _update_publication_row(publication_id, draft_id, identity_name, status="publishing")
 
     try:
-        published_url = asyncio.run(
-            _publish_text_via_browser(
-                identity_name,
-                draft_id,
-                approved_text,
-                redis_client,
-                image_path=image_path,
+        try:
+            published_url = asyncio.run(
+                _publish_text_via_browser(
+                    identity_name,
+                    draft_id,
+                    approved_text,
+                    redis_client,
+                    image_path=image_path,
+                )
             )
-        )
+        except Exception as upload_exc:
+            if image_path and allow_fallback and not isinstance(upload_exc, BlockDetected):
+                logger.warning(
+                    "Draft #%s (%s) media upload failed (%s); retrying cleanly text-only.",
+                    draft_id,
+                    identity_name,
+                    upload_exc,
+                )
+                used_text_fallback = True
+                image_path = None
+                published_url = asyncio.run(
+                    _publish_text_via_browser(
+                        identity_name,
+                        draft_id,
+                        approved_text,
+                        redis_client,
+                        image_path=None,
+                    )
+                )
+            else:
+                raise
+
         _increment_account_health(identity_name, "posts_sent")
+        _update_publication_row(
+            publication_id,
+            draft_id,
+            identity_name,
+            status="published",
+            published_url=published_url,
+            used_text_fallback=used_text_fallback,
+            error=None,
+        )
         with get_sync_session() as session:
             session.execute(
                 text(
-                    "UPDATE post_drafts SET status = 'published', published_at = NOW(), "
+                    "UPDATE post_drafts SET status = 'published', published_at = COALESCE(published_at, NOW()), "
                     "published_url = :url, error = NULL, updated_at = NOW() WHERE id = :id"
                 ),
                 {"id": draft_id, "url": published_url},
             )
-            if draft.get("image_job_id"):
+            if draft.get("image_job_id") and image_path:
                 session.execute(
                     text("UPDATE image_generation_jobs SET status = 'PUBLISHED', updated_at = NOW() WHERE id = :jid"),
                     {"jid": int(draft["image_job_id"])},
@@ -508,39 +663,52 @@ def publish_linkedin_post(draft_id: int) -> dict[str, Any]:
             memory.add_gold(get_memory_root(), approved_text, source="published", post_id=f"post-{draft_id}")
         except Exception:
             pass
-        write_audit_log_sync("INFO", "publisher", f"Published LinkedIn post #{draft_id}", {"draft_id": draft_id, "url": published_url})
-        mode_lbl = "with branded poster" if image_path else "text-only"
+        write_audit_log_sync(
+            "INFO",
+            "publisher",
+            f"Published LinkedIn post #{draft_id} on {identity_name}",
+            {"draft_id": draft_id, "identity": identity_name, "url": published_url, "text_fallback": used_text_fallback},
+        )
+        mode_lbl = "with branded poster" if image_path else ("text-only fallback" if used_text_fallback else "text-only")
         _notify_sync(
             draft,
-            f"✅ LinkedIn Post #{draft_id} uploaded ({mode_lbl})!\n"
+            f"✅ LinkedIn Post #{draft_id} uploaded on {identity_name} ({mode_lbl})!\n"
             f"Link: {published_url}\n\n{approved_text[:280]}",
         )
-        return {"status": "published", "draft_id": draft_id, "published_url": published_url}
+        return {
+            "status": "published",
+            "draft_id": draft_id,
+            "identity": identity_name,
+            "published_url": published_url,
+            "used_text_fallback": used_text_fallback,
+        }
 
     except BlockDetected as blk:
         _mark_identity_restricted(identity_name, f"BlockDetected during post #{draft_id}: {blk}")
         with get_sync_session() as session:
             session.execute(
-                text("UPDATE post_drafts SET status = 'failed', error = :err, updated_at = NOW() WHERE id = :id"),
+                text("UPDATE post_drafts SET status = 'failed', error = :err, updated_at = NOW() WHERE id = :id AND status != 'published'"),
                 {"id": draft_id, "err": str(blk)},
             )
+        _update_publication_row(publication_id, draft_id, identity_name, status="failed", error=str(blk))
         _notify_sync(
             draft,
-            f"🚨 LinkedIn Post #{draft_id} was NOT uploaded.\nReason: LinkedIn security/challenge block ({blk}). Automation paused.",
+            f"🚨 LinkedIn Post #{draft_id} ({identity_name}) was NOT uploaded.\nReason: LinkedIn security/challenge block ({blk}). Automation paused.",
         )
-        return {"status": "blocked_detected", "draft_id": draft_id, "detail": str(blk)}
+        return {"status": "blocked_detected", "draft_id": draft_id, "identity": identity_name, "detail": str(blk)}
 
     except Exception as exc:
         err = str(exc)
         with get_sync_session() as session:
             session.execute(
-                text("UPDATE post_drafts SET status = 'failed', error = :err, updated_at = NOW() WHERE id = :id"),
+                text("UPDATE post_drafts SET status = 'failed', error = :err, updated_at = NOW() WHERE id = :id AND status != 'published'"),
                 {"id": draft_id, "err": err[:1000]},
             )
-        write_audit_log_sync("ERROR", "publisher", f"Post #{draft_id} failed: {err}", {"draft_id": draft_id})
+        _update_publication_row(publication_id, draft_id, identity_name, status="failed", error=err)
+        write_audit_log_sync("ERROR", "publisher", f"Post #{draft_id} ({identity_name}) failed: {err}", {"draft_id": draft_id, "identity": identity_name})
         _notify_sync(
             draft,
-            f"❌ LinkedIn Post #{draft_id} was NOT uploaded.\nReason: {err[:800]}",
+            f"❌ LinkedIn Post #{draft_id} ({identity_name}) was NOT uploaded.\nReason: {err[:800]}",
         )
-        return {"status": "failed", "draft_id": draft_id, "detail": err}
+        return {"status": "failed", "draft_id": draft_id, "identity": identity_name, "detail": err}
 

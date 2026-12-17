@@ -29,22 +29,64 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 CANDIDATES_DIR = PROJECT_ROOT / ".sessions" / "post_media" / "candidates"
 
 
-def _mark_job_failed(job_id: int, draft_id: int, err: str) -> None:
+def _handle_image_failure_and_maybe_publish(job_id: int, draft_id: int, err: str) -> dict[str, Any]:
+    """Record image failure and fall back cleanly to text-only publishing so JD production never stops."""
+    auto_publish = False
+    allow_fallback = True
     with get_sync_session() as session:
         session.execute(
             text(
                 "UPDATE image_generation_jobs SET status = 'FAILED', error = :err, updated_at = NOW() "
-                "WHERE id = :job_id"
+                "WHERE id = :job_id AND status NOT IN ('ARCHIVED', 'REJECTED')"
             ),
             {"job_id": job_id, "err": err[:1000]},
         )
-        session.execute(
-            text(
-                "UPDATE post_drafts SET image_status = 'failed', status = 'awaiting_approval', "
-                "error = :err, updated_at = NOW() WHERE id = :draft_id"
-            ),
-            {"draft_id": draft_id, "err": f"Poster generation failed: {err[:500]}"},
-        )
+        draft_row = session.execute(
+            text("SELECT id, draft_text, approved_text, auto_publish, allow_text_fallback, jd_email_id FROM post_drafts WHERE id = :id"),
+            {"id": draft_id},
+        ).mappings().first()
+        if draft_row:
+            auto_publish = bool(draft_row.get("auto_publish"))
+            allow_fallback = bool(draft_row.get("allow_text_fallback", True))
+            if allow_fallback:
+                final_text = str(draft_row.get("approved_text") or draft_row.get("draft_text") or "").strip()
+                new_status = "approved" if (auto_publish and final_text) else "awaiting_approval"
+                session.execute(
+                    text(
+                        "UPDATE post_drafts SET with_image = FALSE, image_status = 'fallback_text', "
+                        "status = :st, approved_text = COALESCE(approved_text, :txt), "
+                        "approved_at = CASE WHEN :auto THEN COALESCE(approved_at, NOW()) ELSE approved_at END, "
+                        "error = :err, updated_at = NOW() WHERE id = :draft_id"
+                    ),
+                    {
+                        "draft_id": draft_id,
+                        "st": new_status,
+                        "txt": final_text,
+                        "auto": auto_publish,
+                        "err": f"Image unavailable ({err[:240]}); continuing text-only.",
+                    },
+                )
+            else:
+                session.execute(
+                    text(
+                        "UPDATE post_drafts SET image_status = 'failed', status = 'awaiting_approval', "
+                        "error = :err, updated_at = NOW() WHERE id = :draft_id"
+                    ),
+                    {"draft_id": draft_id, "err": f"Poster generation failed: {err[:500]}"},
+                )
+
+    if allow_fallback and auto_publish:
+        from app.services.post_studio import dispatch_draft_publications_sync
+
+        dispatch_draft_publications_sync(draft_id)
+        return {"status": "fallback_text_published", "draft_id": draft_id, "job_id": job_id, "error": err}
+
+    _notify_poster_ready_sync(draft_id, ok=False, error=err)
+    return {"status": "failed", "draft_id": draft_id, "job_id": job_id, "error": err}
+
+
+def _mark_job_failed(job_id: int, draft_id: int, err: str) -> None:
+    _handle_image_failure_and_maybe_publish(job_id, draft_id, err)
 
 
 def _notify_poster_ready_sync(draft_id: int, ok: bool, error: Optional[str] = None) -> None:
@@ -73,16 +115,9 @@ def generate_poster_for_draft(draft_id: int, job_id: int) -> dict[str, Any]:
                 ),
                 {"job_id": job_id, "err": msg},
             )
-            session.execute(
-                text(
-                    "UPDATE post_drafts SET image_status = 'failed', status = 'awaiting_approval', "
-                    "error = :err, updated_at = NOW() WHERE id = :draft_id"
-                ),
-                {"draft_id": draft_id, "err": msg},
-            )
         write_audit_log_sync("WARNING", "image_gen", msg, {"draft_id": draft_id, "job_id": job_id})
-        _notify_poster_ready_sync(draft_id, ok=False, error=msg)
-        return {"status": "provider_disabled", "draft_id": draft_id, "job_id": job_id}
+        res = _handle_image_failure_and_maybe_publish(job_id, draft_id, msg)
+        return {"status": "provider_disabled", **res}
 
     with get_sync_session() as session:
         job = session.execute(
@@ -157,16 +192,12 @@ def generate_poster_for_draft(draft_id: int, job_id: int) -> dict[str, Any]:
                 provider_name = "procedural"
             except Exception as fb_exc:
                 err = f"{exc} | procedural fallback failed: {fb_exc}"
-                _mark_job_failed(job_id, draft_id, err)
                 write_audit_log_sync("ERROR", "image_gen", err, {"draft_id": draft_id, "job_id": job_id})
-                _notify_poster_ready_sync(draft_id, ok=False, error=err)
-                return {"status": "failed", "draft_id": draft_id, "job_id": job_id, "error": err}
+                return _handle_image_failure_and_maybe_publish(job_id, draft_id, err)
         else:
             err = str(exc)
-            _mark_job_failed(job_id, draft_id, err)
             write_audit_log_sync("ERROR", "image_gen", f"Image job #{job_id} failed: {err}", {"draft_id": draft_id, "job_id": job_id})
-            _notify_poster_ready_sync(draft_id, ok=False, error=err)
-            return {"status": "failed", "draft_id": draft_id, "job_id": job_id, "error": err}
+            return _handle_image_failure_and_maybe_publish(job_id, draft_id, err)
 
     # Background written to candidate storage -> mark GENERATED
     with get_sync_session() as session:
@@ -189,10 +220,9 @@ def generate_poster_for_draft(draft_id: int, job_id: int) -> dict[str, Any]:
     ok, qa_report = compose_poster_image(poster_spec, result.image_path, composed_path, spec_out_path=spec_path)
     if not ok or not composed_path.exists():
         err = "Poster QA failed: " + "; ".join(qa_report.get("errors") or ["compose_poster exited non-zero"])
-        _mark_job_failed(job_id, draft_id, err)
         write_audit_log_sync("ERROR", "image_gen", err, {"draft_id": draft_id, "job_id": job_id, "qa": qa_report})
-        _notify_poster_ready_sync(draft_id, ok=False, error=err)
-        return {"status": "qa_failed", "draft_id": draft_id, "job_id": job_id, "error": err}
+        res = _handle_image_failure_and_maybe_publish(job_id, draft_id, err)
+        return {"status": "qa_failed", **res}
 
     # LinkedIn image limit check (5MB)
     size_bytes = composed_path.stat().st_size
@@ -204,6 +234,7 @@ def generate_poster_for_draft(draft_id: int, job_id: int) -> dict[str, Any]:
             im.convert("RGB").save(jpg_path, format="JPEG", quality=92, optimize=True)
             composed_path = jpg_path
 
+    auto_publish_now = False
     with get_sync_session() as session:
         session.execute(
             text(
@@ -214,10 +245,18 @@ def generate_poster_for_draft(draft_id: int, job_id: int) -> dict[str, Any]:
             ),
             {"id": job_id, "img_path": str(composed_path), "qa": json.dumps(qa_report)},
         )
+        drow = session.execute(
+            text("SELECT draft_text, approved_text, auto_publish FROM post_drafts WHERE id = :id"),
+            {"id": draft_id},
+        ).mappings().first()
+        auto_publish_now = bool(drow and drow.get("auto_publish"))
+        final_text = str((drow or {}).get("approved_text") or (drow or {}).get("draft_text") or "").strip()
         session.execute(
             text(
                 "UPDATE post_drafts "
-                "SET image_path = :img_path, image_status = 'ready', status = 'awaiting_approval', "
+                "SET image_path = :img_path, image_status = 'ready', "
+                "status = :st, approved_text = COALESCE(approved_text, :txt), "
+                "approved_at = CASE WHEN :auto THEN COALESCE(approved_at, NOW()) ELSE approved_at END, "
                 "poster_spec_json = CAST(:spec AS jsonb), error = NULL, updated_at = NOW() "
                 "WHERE id = :id"
             ),
@@ -225,6 +264,9 @@ def generate_poster_for_draft(draft_id: int, job_id: int) -> dict[str, Any]:
                 "id": draft_id,
                 "img_path": str(composed_path),
                 "spec": json.dumps(poster_spec),
+                "st": "approved" if auto_publish_now else "awaiting_approval",
+                "txt": final_text,
+                "auto": auto_publish_now,
             },
         )
 
@@ -234,6 +276,17 @@ def generate_poster_for_draft(draft_id: int, job_id: int) -> dict[str, Any]:
         f"Composed poster #{job_id} for draft #{draft_id} via {provider_name}",
         {"draft_id": draft_id, "job_id": job_id, "provider": provider_name, "archetype": archetype},
     )
+    if auto_publish_now:
+        from app.services.post_studio import dispatch_draft_publications_sync
+
+        dispatch_draft_publications_sync(draft_id)
+        return {
+            "status": "auto_dispatched",
+            "draft_id": draft_id,
+            "job_id": job_id,
+            "provider_name": provider_name,
+            "image_path": str(composed_path),
+        }
     _notify_poster_ready_sync(draft_id, ok=True)
     return {
         "status": "reviewing",

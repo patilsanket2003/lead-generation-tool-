@@ -54,6 +54,8 @@ from app.models.schemas import (
     LinkedInConnectRequest,
     LinkedInPasswordLoginRequest,
     LinkedInVerifyCodeRequest,
+    MailConfigUpdateRequest,
+    MailIngestTestRequest,
     OutreachExecuteRequest,
     PostApproveRequest,
     PostDraftUpdateRequest,
@@ -63,6 +65,8 @@ from app.models.schemas import (
     SearchesUpdateRequest,
     TelegramUpdatePayload,
     TriggerResponse,
+    UserCreateRequest,
+    UserUpdateRequest,
     VoiceMemorySaveRequest,
     WhatsAppIncomingPayload,
     WhatsAppPairingRequest,
@@ -88,6 +92,22 @@ from app.services.image_providers import (
     is_image_provider_enabled,
     set_active_image_provider,
 )
+from app.models.users import (
+    authenticate_user,
+    create_user,
+    get_user_by_id,
+    list_users,
+    seed_default_admin_sync,
+    update_user,
+)
+from app.services.mail_ingest import (
+    get_mail_config,
+    ingest_single_email_payload,
+    poll_jd_mailbox_once,
+    save_mail_config,
+    test_imap_connection,
+)
+from app.tasks.mail_watcher import poll_jd_inbox
 from app.services.keyword_intelligence import (
     generate_smart_search_queries,
     load_hr_catalogue,
@@ -102,6 +122,7 @@ from app.services.scraper_guard import (
     save_scraper_config,
 )
 from app.services.post_studio import (
+    approve_and_dispatch_post,
     approve_post_draft,
     decide_rubric_proposal,
     get_image_jobs_summary,
@@ -151,7 +172,10 @@ LOGO_PATH = Path(__file__).resolve().parent / "static" / "zodiac-logo.webp"
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
     ensure_post_studio_schema()
-    tg_task = asyncio.create_task(telegram_polling_loop())
+    seed_default_admin_sync()
+    tg_task = None
+    if os.getenv("DISABLE_TELEGRAM_POLLING", "false").strip().lower() != "true":
+        tg_task = asyncio.create_task(telegram_polling_loop())
     try:
         yield
     finally:
@@ -237,14 +261,129 @@ def _is_request_authenticated(request: Request) -> bool:
     return False
 
 
+def _rbac_signing_key() -> bytes:
+    secret = os.getenv("SESSION_SECRET", "").strip() or os.getenv("DASHBOARD_PASSWORD", "").strip() or "zodiac-bd-rbac-default-secret"
+    return hashlib.sha256(f"zodiac-rbac-v2:{secret}".encode("utf-8")).digest()
+
+
+def _create_user_session_token(user: dict[str, Any]) -> str:
+    exp = int(time.time()) + _SESSION_TTL_SEC
+    payload = json.dumps(
+        {
+            "uid": int(user.get("id") or 0),
+            "email": str(user.get("email") or ""),
+            "role": str(user.get("role") or "admin"),
+            "exp": exp,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    sig = hmac.new(_rbac_signing_key(), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"u2.{payload_b64}.{sig}"
+
+
+def _decode_user_session_token(token: str) -> Optional[dict[str, Any]]:
+    if not token or not token.startswith("u2."):
+        return None
+    try:
+        _, payload_b64, sig = token.split(".", 2)
+        expected_sig = hmac.new(_rbac_signing_key(), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected_sig):
+            return None
+        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if int(data.get("exp") or 0) < int(time.time()):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _build_default_admin_user() -> dict[str, Any]:
+    email = os.getenv("DASHBOARD_USERNAME", "sanketmacs28@gmail.com").strip() or "sanketmacs28@gmail.com"
+    return {
+        "id": 1,
+        "email": email,
+        "full_name": os.getenv("DEFAULT_ADMIN_NAME", "Sanket Patil").strip() or "Sanket Patil",
+        "role": "admin",
+        "linkedin_identity_name": get_active_identity_name(),
+        "is_active": True,
+    }
+
+
+async def _resolve_request_user(request: Request) -> Optional[dict[str, Any]]:
+    expected_pw = os.getenv("DASHBOARD_PASSWORD", "").strip()
+    expected_user = os.getenv("DASHBOARD_USERNAME", "admin").strip() or "admin"
+
+    cookie_val = request.cookies.get(_SESSION_COOKIE_NAME, "")
+    decoded = _decode_user_session_token(cookie_val)
+    if decoded:
+        uid = int(decoded.get("uid") or 0)
+        if uid > 0:
+            db_user = await get_user_by_id(uid)
+            if db_user and db_user.get("is_active"):
+                return db_user
+            return None
+        return _build_default_admin_user()
+
+    if expected_pw and _verify_session_token(cookie_val, expected_user, expected_pw):
+        db_admin = await get_user_by_id(1)
+        return db_admin if (db_admin and db_admin.get("is_active")) else _build_default_admin_user()
+
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("basic "):
+        try:
+            raw = base64.b64decode(auth_header.split(" ", 1)[1].strip()).decode("utf-8")
+            u, p = raw.split(":", 1)
+            db_user = await authenticate_user(u, p)
+            if db_user:
+                return db_user
+            if expected_pw and hmac.compare_digest(u, expected_user) and hmac.compare_digest(p, expected_pw):
+                db_admin = await get_user_by_id(1)
+                return db_admin if (db_admin and db_admin.get("is_active")) else _build_default_admin_user()
+        except Exception:
+            pass
+    return None
+
+
+def _current_user(request: Request) -> dict[str, Any]:
+    u = getattr(request.state, "user", None)
+    if isinstance(u, dict):
+        return u
+    return _build_default_admin_user()
+
+
+def _require_admin(request: Request) -> dict[str, Any]:
+    user = _current_user(request)
+    if str(user.get("role") or "") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required.")
+    return user
+
+
+def _effective_linkedin_identity(user: dict[str, Any], requested: Optional[str] = None, *, is_scraper: bool = False) -> str:
+    if str(user.get("role") or "") != "admin":
+        if is_scraper:
+            raise HTTPException(status_code=403, detail="Only Admins can connect scraper accounts.")
+        return str(user.get("linkedin_identity_name") or f"tl-{user.get('id') or 0}")
+    cand = (requested or get_active_identity_name()).strip() or "bd-bot-1"
+    return cand
+
+
 @app.middleware("http")
 async def _dashboard_basic_auth(request: Request, call_next: Any) -> Response:
-    """Protect the dashboard and management APIs when DASHBOARD_PASSWORD is set."""
-    expected_pw = os.getenv("DASHBOARD_PASSWORD", "").strip()
-    if not expected_pw or request.url.path in _PUBLIC_PATHS:
+    """Protect the dashboard and management APIs with multi-user RBAC & session cookies."""
+    if request.url.path in _PUBLIC_PATHS:
         return await call_next(request)
 
-    if _is_request_authenticated(request):
+    user = await _resolve_request_user(request)
+    expected_pw = os.getenv("DASHBOARD_PASSWORD", "").strip()
+    if user:
+        request.state.user = user
+        return await call_next(request)
+
+    if not expected_pw:
+        db_admin = await get_user_by_id(1)
+        request.state.user = db_admin if (db_admin and db_admin.get("is_active")) else _build_default_admin_user()
         return await call_next(request)
 
     accept = request.headers.get("accept", "")
@@ -343,7 +482,7 @@ def _sync_clients_csv(rows: list[dict[str, Any]]) -> None:
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request) -> Response:
     """Serve the Zodiac transparent-glass login page."""
-    if os.getenv("DASHBOARD_PASSWORD", "").strip() and _is_request_authenticated(request):
+    if os.getenv("DASHBOARD_PASSWORD", "").strip() and (await _resolve_request_user(request)) is not None:
         return RedirectResponse(url="/", status_code=302)
     return HTMLResponse(
         content=LOGIN_HTML,
@@ -353,23 +492,42 @@ async def login_page(request: Request) -> Response:
 
 @app.post("/api/auth/login")
 async def api_auth_login(request: Request) -> JSONResponse:
-    """Validate dashboard credentials and set an HttpOnly signed session cookie."""
+    """Validate Admin or Team Lead credentials and set an HttpOnly signed RBAC session cookie."""
     expected_pw = os.getenv("DASHBOARD_PASSWORD", "").strip()
-    if not expected_pw:
-        return JSONResponse({"status": "ok"})
     expected_user = os.getenv("DASHBOARD_USERNAME", "admin").strip() or "admin"
     try:
         body = await request.json()
     except Exception:
         body = {}
-    username = str(body.get("username") or "").strip()
+    username = str(body.get("username") or body.get("email") or "").strip()
     password = str(body.get("password") or "")
-    if not (hmac.compare_digest(username, expected_user) and hmac.compare_digest(password, expected_pw)):
+
+    user: Optional[dict[str, Any]] = None
+    if username and password:
+        user = await authenticate_user(username, password)
+        if not user and expected_pw and hmac.compare_digest(username, expected_user) and hmac.compare_digest(password, expected_pw):
+            db_admin = await get_user_by_id(1)
+            user = db_admin if (db_admin and db_admin.get("is_active")) else _build_default_admin_user()
+
+    if not user:
+        if not expected_pw and not username and not password:
+            return JSONResponse({"status": "ok"})
         raise HTTPException(status_code=401, detail="Invalid email or password.")
 
-    token = _create_session_token(expected_user, expected_pw)
+    token = _create_user_session_token(user)
     is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
-    resp = JSONResponse({"status": "ok"})
+    resp = JSONResponse(
+        {
+            "status": "ok",
+            "user": {
+                "id": user["id"],
+                "email": user["email"],
+                "full_name": user["full_name"],
+                "role": user["role"],
+                "linkedin_identity_name": user.get("linkedin_identity_name") or "",
+            },
+        }
+    )
     resp.set_cookie(
         key=_SESSION_COOKIE_NAME,
         value=token,
@@ -380,6 +538,22 @@ async def api_auth_login(request: Request) -> JSONResponse:
         path="/",
     )
     return resp
+
+
+@app.get("/api/auth/me")
+async def api_auth_me(request: Request) -> dict[str, Any]:
+    """Return the authenticated user's profile and active UI edition."""
+    user = _current_user(request)
+    return {
+        "user": {
+            "id": user["id"],
+            "email": user["email"],
+            "full_name": user["full_name"],
+            "role": user["role"],
+            "linkedin_identity_name": user.get("linkedin_identity_name") or get_active_identity_name(),
+        },
+        "app_edition": os.getenv("APP_EDITION", "full").strip().lower() or "full",
+    }
 
 
 @app.post("/api/auth/logout")
@@ -448,8 +622,16 @@ async def health() -> HealthResponse:
 
 
 @app.get("/api/state")
-async def get_state() -> dict[str, Any]:
-    """Return live system status, configuration state, and database rows for the UI."""
+async def get_state(request: Request) -> dict[str, Any]:
+    """Return live system status, configuration state, and RBAC-scoped database rows for the UI."""
+    user = _current_user(request)
+    is_admin = str(user.get("role") or "") == "admin"
+    central_identity = get_active_identity_name()
+    identity_name = (
+        central_identity
+        if is_admin
+        else (str(user.get("linkedin_identity_name") or f"tl-{user.get('id') or 0}"))
+    )
     db_connected = False
     redis_connected = False
 
@@ -471,7 +653,6 @@ async def get_state() -> dict[str, Any]:
         finally:
             await client.aclose()
 
-    identity_name = get_active_identity_name()
     cookie_file = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
     cookie_count = 0
     has_li_at = False
@@ -712,9 +893,21 @@ async def get_state() -> dict[str, Any]:
                 for r in audit_res.mappings().all()
             ]
         try:
-            post_drafts = await list_post_drafts(limit=25)
+            post_drafts = await list_post_drafts(limit=40, user_id=None if is_admin else int(user["id"]))
         except Exception:
             post_drafts = []
+
+    if not is_admin:
+        clients = []
+        leads = []
+        prospects = []
+        structured_contacts = []
+        structured_leads = []
+        actions = []
+        replies = []
+        account_health = []
+        audit_log = []
+        counts = {"clients": 0, "posts": 0, "prospects": 0, "actions": 0, "replies": 0}
 
     try:
         post_memory = get_memory_snapshot()
@@ -773,7 +966,17 @@ async def get_state() -> dict[str, Any]:
         "by_date": by_date,
     }
 
+    edition = os.getenv("APP_EDITION", "full").strip().lower() or "full"
     return {
+        "user": {
+            "id": user["id"],
+            "email": user["email"],
+            "full_name": user["full_name"],
+            "role": user["role"],
+            "linkedin_identity_name": identity_name,
+        },
+        "app_edition": edition,
+        "central_identity_name": central_identity,
         "health": {
             "database": "connected" if db_connected else "disconnected",
             "redis": "connected" if redis_connected else "disconnected",
@@ -829,8 +1032,9 @@ async def get_state() -> dict[str, Any]:
 
 
 @app.post("/api/clients")
-async def add_client(payload: ClientPlacementCreate) -> dict[str, Any]:
+async def add_client(request: Request, payload: ClientPlacementCreate) -> dict[str, Any]:
     """Insert a real past client placement into clients_experience and sync seed_clients.csv."""
+    _require_admin(request)
     skills = [s.strip() for s in payload.key_skills if s.strip()]
     try:
         async with get_async_session() as session:
@@ -872,8 +1076,9 @@ async def add_client(payload: ClientPlacementCreate) -> dict[str, Any]:
 
 
 @app.delete("/api/clients/{client_id}")
-async def delete_client(client_id: int) -> dict[str, Any]:
+async def delete_client(request: Request, client_id: int) -> dict[str, Any]:
     """Delete a client placement row and sync seed_clients.csv."""
+    _require_admin(request)
     try:
         async with get_async_session() as session:
             await session.execute(
@@ -946,8 +1151,9 @@ async def import_clients_from_csv() -> dict[str, Any]:
 
 
 @app.put("/api/searches")
-async def update_searches(payload: SearchesUpdateRequest) -> dict[str, Any]:
+async def update_searches(request: Request, payload: SearchesUpdateRequest) -> dict[str, Any]:
     """Update search queries in Redis and config/searches.yaml."""
+    _require_admin(request)
     cleaned = [q.strip() for q in payload.queries if q.strip()]
     if not cleaned:
         raise HTTPException(status_code=400, detail="At least one search query is required.")
@@ -971,8 +1177,9 @@ async def update_searches(payload: SearchesUpdateRequest) -> dict[str, Any]:
 
 
 @app.post("/api/settings/gates")
-async def update_gates(payload: GatesUpdateRequest) -> dict[str, Any]:
+async def update_gates(request: Request, payload: GatesUpdateRequest) -> dict[str, Any]:
     """Toggle scraping, outreach, and connection request gates via Redis + .env."""
+    _require_admin(request)
     try:
         if payload.enable_linkedin_scraping is not None:
             set_feature_flag("ENABLE_LINKEDIN_SCRAPING", payload.enable_linkedin_scraping)
@@ -1037,12 +1244,10 @@ async def update_gates(payload: GatesUpdateRequest) -> dict[str, Any]:
 
 
 @app.post("/api/linkedin/connect")
-async def connect_linkedin_session(payload: LinkedInConnectRequest) -> dict[str, Any]:
+async def connect_linkedin_session(request: Request, payload: LinkedInConnectRequest) -> dict[str, Any]:
     """Save LinkedIn session cookies (.sessions/<identity>.cookies.json) from li_at or JSON export."""
-    identity_name = (
-        (payload.identity_name or get_active_identity_name()).strip()
-        or "bd-bot-1"
-    )
+    user = _current_user(request)
+    identity_name = _effective_linkedin_identity(user, payload.identity_name, is_scraper=payload.is_scraper)
     if not all(c.isalnum() or c in {"-", "_"} for c in identity_name):
         raise HTTPException(status_code=400, detail="Identity name may only contain letters, digits, '-' and '_'.")
 
@@ -1082,10 +1287,12 @@ async def connect_linkedin_session(payload: LinkedInConnectRequest) -> dict[str,
 
         if payload.is_scraper:
             add_scraper_identity(identity_name)
-        else:
+        elif not identity_name.startswith("tl-"):
             set_active_identity_name(identity_name)
             clear_connected_linkedin_profile(identity_name)
             _upsert_env_key("STEALTH_IDENTITY_NAME", identity_name)
+        else:
+            clear_connected_linkedin_profile(identity_name)
 
         await write_audit_log_async(
             "INFO",
@@ -1167,7 +1374,7 @@ async def _finalize_login_cookies(
     if is_scraper:
         add_scraper_identity(identity_name)
         clear_scraper_lock(identity_name)
-    else:
+    elif not identity_name.startswith("tl-"):
         set_active_identity_name(identity_name)
         _upsert_env_key("STEALTH_IDENTITY_NAME", identity_name)
     profile: dict[str, str] = {}
@@ -1208,10 +1415,11 @@ async def _finalize_login_cookies(
 
 
 @app.post("/api/linkedin/disconnect")
-async def disconnect_linkedin_session() -> dict[str, Any]:
-    """Remove saved LinkedIn cookies for the active identity so user can sign into another account."""
+async def disconnect_linkedin_session(request: Request) -> dict[str, Any]:
+    """Remove saved LinkedIn cookies for the active user's LinkedIn identity."""
     await _close_pending_login()
-    identity_name = get_active_identity_name()
+    user = _current_user(request)
+    identity_name = _effective_linkedin_identity(user)
     cookie_path = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
     removed = False
     if cookie_path.exists():
@@ -1231,12 +1439,10 @@ async def disconnect_linkedin_session() -> dict[str, Any]:
 
 
 @app.post("/api/linkedin/login")
-async def linkedin_password_login(payload: LinkedInPasswordLoginRequest) -> dict[str, Any]:
+async def linkedin_password_login(request: Request, payload: LinkedInPasswordLoginRequest) -> dict[str, Any]:
     """Sign into LinkedIn via StealthBrowser using email/password (credentials never saved)."""
-    identity_name = (
-        (payload.identity_name or get_active_identity_name()).strip()
-        or "bd-bot-1"
-    )
+    user = _current_user(request)
+    identity_name = _effective_linkedin_identity(user, payload.identity_name, is_scraper=payload.is_scraper)
     await _close_pending_login()
 
     sb = StealthBrowser()
@@ -1455,9 +1661,10 @@ async def linkedin_submit_code(payload: LinkedInVerifyCodeRequest) -> dict[str, 
 
 
 @app.post("/api/linkedin/verify")
-async def verify_linkedin_session() -> dict[str, Any]:
+async def verify_linkedin_session(request: Request) -> dict[str, Any]:
     """Verify the saved LinkedIn session live by navigating to linkedin.com/feed/ in StealthBrowser."""
-    identity_name = get_active_identity_name()
+    user = _current_user(request)
+    identity_name = _effective_linkedin_identity(user)
     cookie_path = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
     if not cookie_path.exists():
         return {
@@ -1521,9 +1728,10 @@ async def verify_linkedin_session() -> dict[str, Any]:
 
 
 @app.post("/api/linkedin/reset-breaker")
-async def reset_circuit_breaker() -> dict[str, Any]:
+async def reset_circuit_breaker(request: Request) -> dict[str, Any]:
     """Clear restricted_at on account_health after human verification."""
-    identity_name = get_active_identity_name()
+    user = _current_user(request)
+    identity_name = _effective_linkedin_identity(user)
     try:
         async with get_async_session() as session:
             await session.execute(
@@ -1556,8 +1764,9 @@ async def test_telegram() -> dict[str, Any]:
 
 
 @app.post("/api/leads/find-b2b", response_model=TriggerResponse)
-async def trigger_b2b_lead_finder(payload: LeadFinderRequest) -> TriggerResponse:
+async def trigger_b2b_lead_finder(request: Request, payload: LeadFinderRequest) -> TriggerResponse:
     """Enqueue pipelinelabs/lead-scraper-apollo-zoominfo-lusha-ppe contact search."""
+    _require_admin(request)
     try:
         if not is_feature_enabled("ENABLE_LINKEDIN_SCRAPING", False):
             set_feature_flag("ENABLE_LINKEDIN_SCRAPING", True)
@@ -1728,9 +1937,18 @@ async def webhook_apify(payload: ApifyWebhookPayload) -> TriggerResponse:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+def _ensure_draft_access(user: dict[str, Any], draft: Optional[dict[str, Any]], draft_id: int) -> dict[str, Any]:
+    if not draft:
+        raise HTTPException(status_code=404, detail=f"Post draft #{draft_id} not found")
+    if str(user.get("role") or "") != "admin" and draft.get("created_by_user_id") != user.get("id"):
+        raise HTTPException(status_code=403, detail="You can only view or manage your own job posts.")
+    return draft
+
+
 @app.post("/api/social-posts/plan")
-async def api_plan_social_post(payload: PostPlanRequest) -> dict[str, Any]:
+async def api_plan_social_post(request: Request, payload: PostPlanRequest) -> dict[str, Any]:
     """Generate hooks + HR LinkedIn draft, run Humanizer V3 & QA gate, and store for approval."""
+    user = _current_user(request)
     try:
         draft = await plan_and_humanize_post(
             prompt=payload.prompt,
@@ -1739,6 +1957,9 @@ async def api_plan_social_post(payload: PostPlanRequest) -> dict[str, Any]:
             target_chars=payload.target_chars,
             source_channel=payload.source_channel,
             with_image=payload.with_image,
+            created_by_user_id=int(user["id"]),
+            auto_publish=False,
+            allow_text_fallback=True,
         )
         return {"status": "ok", "draft": draft}
     except Exception as exc:
@@ -1747,8 +1968,10 @@ async def api_plan_social_post(payload: PostPlanRequest) -> dict[str, Any]:
 
 
 @app.post("/api/social-posts/{draft_id}/select-hook")
-async def api_select_social_hook(draft_id: int, hook_index: int = Query(..., ge=0)) -> dict[str, Any]:
+async def api_select_social_hook(request: Request, draft_id: int, hook_index: int = Query(..., ge=0)) -> dict[str, Any]:
     """Switch the opening hook on a draft and log choice into Harness Memory."""
+    user = _current_user(request)
+    _ensure_draft_access(user, await get_post_draft(draft_id), draft_id)
     try:
         draft = await select_post_hook(draft_id, hook_index)
         return {"status": "ok", "draft": draft}
@@ -1759,8 +1982,10 @@ async def api_select_social_hook(draft_id: int, hook_index: int = Query(..., ge=
 
 
 @app.put("/api/social-posts/{draft_id}")
-async def api_update_social_post(draft_id: int, payload: PostDraftUpdateRequest) -> dict[str, Any]:
+async def api_update_social_post(request: Request, draft_id: int, payload: PostDraftUpdateRequest) -> dict[str, Any]:
     """Save edited post caption and re-run QA checks."""
+    user = _current_user(request)
+    _ensure_draft_access(user, await get_post_draft(draft_id), draft_id)
     try:
         draft = await update_post_draft(draft_id, payload.draft_text)
         return {"status": "ok", "draft": draft}
@@ -1771,10 +1996,11 @@ async def api_update_social_post(draft_id: int, payload: PostDraftUpdateRequest)
 
 
 @app.get("/api/social-posts/{draft_id}/image")
-async def api_get_social_post_image(draft_id: int) -> FileResponse:
+async def api_get_social_post_image(request: Request, draft_id: int) -> FileResponse:
     """Serve the composed candidate poster PNG/JPG for a Post Studio draft."""
-    draft = await get_post_draft(draft_id)
-    if not draft or not draft.get("image_path"):
+    user = _current_user(request)
+    draft = _ensure_draft_access(user, await get_post_draft(draft_id), draft_id)
+    if not draft.get("image_path"):
         raise HTTPException(status_code=404, detail="Poster image not found for this draft")
     img_path = Path(str(draft["image_path"]))
     if not img_path.exists() or not img_path.is_file():
@@ -1784,8 +2010,10 @@ async def api_get_social_post_image(draft_id: int) -> FileResponse:
 
 
 @app.post("/api/social-posts/{draft_id}/regen-image")
-async def api_regen_social_post_image(draft_id: int) -> dict[str, Any]:
+async def api_regen_social_post_image(request: Request, draft_id: int) -> dict[str, Any]:
     """Reject prior poster candidate and enqueue a fresh image generation job."""
+    user = _current_user(request)
+    _ensure_draft_access(user, await get_post_draft(draft_id), draft_id)
     try:
         draft = await regenerate_draft_image(draft_id)
         return {"status": "queued", "draft": draft}
@@ -1796,52 +2024,54 @@ async def api_regen_social_post_image(draft_id: int) -> dict[str, Any]:
 
 
 @app.post("/api/social-posts/{draft_id}/approve")
-async def api_approve_social_post(draft_id: int, payload: Optional[PostApproveRequest] = None) -> dict[str, Any]:
-    """Require explicit human approval, update Harness Memory, and enqueue humanoid publish if enabled."""
-    existing = await get_post_draft(draft_id)
-    if not existing:
-        raise HTTPException(status_code=404, detail=f"Post draft #{draft_id} not found")
+async def api_approve_social_post(
+    request: Request,
+    draft_id: int,
+    payload: Optional[PostApproveRequest] = None,
+) -> dict[str, Any]:
+    """Approve draft once and fan out LinkedIn publish (TL personal + centralized mirror, zero extra generation)."""
+    user = _current_user(request)
+    existing = _ensure_draft_access(user, await get_post_draft(draft_id), draft_id)
     if existing.get("with_image"):
         img_st = existing.get("image_status")
         img_path = str(existing.get("image_path") or "").strip()
         if existing.get("status") == "generating_image" or img_st in {"queued", "generating"}:
             raise HTTPException(status_code=409, detail="Poster image is still generating. Please wait for preview.")
-        if img_st != "ready" or not img_path or not Path(img_path).exists():
+        if (img_st != "ready" or not img_path or not Path(img_path).exists()) and not bool(existing.get("allow_text_fallback", True)):
             raise HTTPException(
                 status_code=400,
                 detail="Poster image failed or is missing. Click Regen Image before approving.",
             )
 
+    override = payload.approved_text if payload else None
+    publish_now = payload.publish_now if payload else True
+    posting_on = is_feature_enabled("ENABLE_LINKEDIN_POSTING", default=False)
     try:
-        override = payload.approved_text if payload else None
-        publish_now = payload.publish_now if payload else True
-        draft = await approve_post_draft(draft_id, approved_text=override)
+        draft = await approve_and_dispatch_post(
+            draft_id,
+            approved_text=override,
+            actor_user_id=int(user["id"]),
+            publish_now=bool(publish_now and posting_on),
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    task_id = None
-    if publish_now and is_feature_enabled("ENABLE_LINKEDIN_POSTING", default=False):
-        identity_name = get_active_identity_name()
-        if not (SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json").exists():
-            raise HTTPException(
-                status_code=400,
-                detail="LinkedIn session cookies missing. Connect your LinkedIn account under Setup first.",
-            )
-        task = publish_linkedin_post.delay(draft_id)
-        task_id = str(task.id)
-
+    pubs = draft.get("publications") or []
     return {
         "status": "approved",
-        "task_id": task_id,
-        "posting_enabled": is_feature_enabled("ENABLE_LINKEDIN_POSTING", default=False),
+        "task_id": str(pubs[0]["id"]) if pubs else None,
+        "publications": pubs,
+        "posting_enabled": posting_on,
         "draft": draft,
     }
 
 
 @app.post("/api/social-posts/{draft_id}/cancel")
-async def api_cancel_social_post(draft_id: int) -> dict[str, str]:
+async def api_cancel_social_post(request: Request, draft_id: int) -> dict[str, str]:
+    user = _current_user(request)
+    _ensure_draft_access(user, await get_post_draft(draft_id), draft_id)
     async with get_async_session() as session:
         await session.execute(
             text("UPDATE post_drafts SET status = 'cancelled', updated_at = NOW() WHERE id = :id"),
@@ -1851,21 +2081,335 @@ async def api_cancel_social_post(draft_id: int) -> dict[str, str]:
 
 
 @app.get("/api/social-posts/memory")
-async def api_get_social_memory() -> dict[str, Any]:
+async def api_get_social_memory(request: Request) -> dict[str, Any]:
+    _require_admin(request)
     return get_memory_snapshot()
 
 
 @app.put("/api/social-posts/memory")
-async def api_save_social_memory(payload: VoiceMemorySaveRequest) -> dict[str, Any]:
+async def api_save_social_memory(request: Request, payload: VoiceMemorySaveRequest) -> dict[str, Any]:
+    _require_admin(request)
     return save_voice_and_story(voice_profile=payload.voice_profile, story_bank=payload.story_bank)
 
 
 @app.post("/api/social-posts/memory/rule")
-async def api_decide_rubric_rule(payload: RubricRuleDecisionRequest) -> dict[str, Any]:
+async def api_decide_rubric_rule(request: Request, payload: RubricRuleDecisionRequest) -> dict[str, Any]:
+    _require_admin(request)
     try:
         return decide_rubric_proposal(payload.proposal_id, payload.approve)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ── Team Lead RBAC, Automated JD Mail Ingestion & Real Analytics ─────────────────
+
+
+@app.get("/api/users")
+async def api_list_users(request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    users = await list_users()
+    for u in users:
+        ident = str(u.get("linkedin_identity_name") or "")
+        u["cookie_connected"] = bool(ident and (SESSIONS_COOKIE_DIR / f"{ident}.cookies.json").exists())
+    return {"users": users}
+
+
+@app.post("/api/users")
+async def api_create_user(request: Request, payload: UserCreateRequest) -> dict[str, Any]:
+    _require_admin(request)
+    try:
+        user = await create_user(
+            email=payload.email,
+            full_name=payload.full_name,
+            password=payload.password,
+            role=payload.role,
+        )
+        await write_audit_log_async("INFO", "rbac", f"Created {user['role']} user '{user['email']}' ({user['linkedin_identity_name']}).")
+        return {"status": "created", "user": user}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/api/users/{user_id}")
+async def api_update_user(request: Request, user_id: int, payload: UserUpdateRequest) -> dict[str, Any]:
+    _require_admin(request)
+    try:
+        user = await update_user(
+            user_id,
+            full_name=payload.full_name,
+            password=payload.password,
+            is_active=payload.is_active,
+        )
+        if not user:
+            raise HTTPException(status_code=404, detail=f"User #{user_id} not found")
+        return {"status": "updated", "user": user}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/mail/config")
+async def api_get_mail_config(request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    return {"config": get_mail_config(mask_secret=True)}
+
+
+@app.put("/api/mail/config")
+async def api_update_mail_config(request: Request, payload: MailConfigUpdateRequest) -> dict[str, Any]:
+    _require_admin(request)
+    updates = payload.model_dump(exclude_none=True)
+    cfg = save_mail_config(updates)
+    await write_audit_log_async("INFO", "jd_mail", f"Updated IMAP JD mailbox config (enabled={cfg.get('enabled')}, host={cfg.get('imap_host')}).")
+    return {"status": "saved", "config": get_mail_config(mask_secret=True)}
+
+
+@app.post("/api/mail/test-connection")
+async def api_test_mail_connection(request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    return test_imap_connection()
+
+
+@app.post("/api/mail/poll-now")
+async def api_poll_mail_now(request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    try:
+        task = poll_jd_inbox.delay(force=True)
+        return {"status": "queued", "task_id": str(task.id)}
+    except Exception:
+        res = await poll_jd_mailbox_once(force=True)
+        return res
+
+
+@app.post("/api/mail/ingest-test")
+async def api_ingest_mail_test(request: Request, payload: MailIngestTestRequest) -> dict[str, Any]:
+    """Simulate/ingest one email directly into the live JD classification, dedupe, and auto-post pipeline."""
+    _require_admin(request)
+    return await ingest_single_email_payload(
+        sender_name=payload.sender_name,
+        sender_email=payload.sender_email,
+        subject=payload.subject,
+        raw_body=payload.body,
+        rfc_message_id=payload.message_id,
+    )
+
+
+@app.get("/api/jd-emails")
+async def api_list_jd_emails(request: Request, limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
+    _require_admin(request)
+    async with get_async_session() as session:
+        res = await session.execute(
+            text(
+                """
+                SELECT e.id, e.rfc_message_id AS message_id, e.sender_name, e.sender_email, e.subject,
+                       e.received_at, e.is_jd_email AS is_jd,
+                       (e.parsed_jd_json->>'reason') AS classification_reason,
+                       (e.dedupe_status = 'duplicate_jd') AS is_duplicate,
+                       e.dedupe_status, e.duplicate_of_email_id, e.pipeline_status,
+                       e.draft_id AS post_draft_id, e.error AS error_message, e.created_at,
+                       d.status AS draft_status, d.published_url AS linkedin_post_url,
+                       (d.image_status = 'fallback_text' OR EXISTS (
+                           SELECT 1 FROM post_publications pp WHERE pp.draft_id = d.id AND pp.used_text_fallback = TRUE
+                       )) AS used_text_fallback
+                FROM jd_emails e
+                LEFT JOIN post_drafts d ON d.id = e.draft_id
+                ORDER BY e.id DESC
+                LIMIT :limit
+                """
+            ),
+            {"limit": limit},
+        )
+        rows = []
+        for r in res.mappings().all():
+            item = dict(r)
+            for k in ("received_at", "created_at"):
+                if item.get(k):
+                    item[k] = item[k].isoformat()
+            rows.append(item)
+    return {"emails": rows}
+
+
+@app.get("/api/analytics/jobs-dashboard")
+async def api_jobs_analytics_dashboard(request: Request) -> dict[str, Any]:
+    """Live zero-mock analytics for Admin (all mail + TL activity) or Team Lead (own posts only)."""
+    user = _current_user(request)
+    is_admin = str(user.get("role") or "") == "admin"
+    uid = int(user["id"])
+
+    async with get_async_session() as session:
+        mail_metrics: dict[str, int] = {
+            "total_received": 0,
+            "jd_detected": 0,
+            "non_jd_ignored": 0,
+            "duplicates_skipped": 0,
+            "posted_total": 0,
+            "posted_with_image": 0,
+            "posted_text_fallback": 0,
+            "remaining_queue": 0,
+            "failed_count": 0,
+        }
+        recent_emails: list[dict[str, Any]] = []
+        tl_summary: list[dict[str, Any]] = []
+
+        if is_admin:
+            m_res = await session.execute(
+                text(
+                    """
+                    SELECT
+                        COUNT(*) AS total_received,
+                        COUNT(*) FILTER (WHERE is_jd_email = TRUE) AS jd_detected,
+                        COUNT(*) FILTER (WHERE is_jd_email = FALSE) AS non_jd_ignored,
+                        COUNT(*) FILTER (WHERE dedupe_status = 'duplicate_jd') AS duplicates_skipped,
+                        COUNT(*) FILTER (WHERE pipeline_status IN ('posted', 'posted_text_fallback')) AS posted_total,
+                        COUNT(*) FILTER (WHERE pipeline_status = 'posted') AS posted_with_image,
+                        COUNT(*) FILTER (WHERE pipeline_status = 'posted_text_fallback') AS posted_text_fallback,
+                        COUNT(*) FILTER (WHERE is_jd_email = TRUE AND dedupe_status = 'unique' AND pipeline_status IN ('ingested', 'draft_queued')) AS remaining_queue,
+                        COUNT(*) FILTER (WHERE pipeline_status = 'failed') AS failed_count
+                    FROM jd_emails
+                    """
+                )
+            )
+            m_row = m_res.mappings().first()
+            if m_row:
+                mail_metrics = {k: int(v or 0) for k, v in dict(m_row).items()}
+
+            e_res = await session.execute(
+                text(
+                    """
+                    SELECT e.id, e.sender_name, e.sender_email, e.subject,
+                           e.received_at, e.is_jd_email AS is_jd,
+                           (e.parsed_jd_json->>'reason') AS classification_reason,
+                           (e.dedupe_status = 'duplicate_jd') AS is_duplicate,
+                           e.dedupe_status, e.duplicate_of_email_id, e.pipeline_status,
+                           e.draft_id AS post_draft_id, e.error AS error_message, e.created_at,
+                           d.status AS draft_status, d.published_url AS linkedin_post_url, d.published_at,
+                           (d.image_status = 'fallback_text' OR EXISTS (
+                               SELECT 1 FROM post_publications pp WHERE pp.draft_id = d.id AND pp.used_text_fallback = TRUE
+                           )) AS used_text_fallback
+                    FROM jd_emails e
+                    LEFT JOIN post_drafts d ON d.id = e.draft_id
+                    ORDER BY e.id DESC
+                    LIMIT 50
+                    """
+                )
+            )
+            for r in e_res.mappings().all():
+                item = dict(r)
+                for k in ("received_at", "created_at", "published_at"):
+                    if item.get(k):
+                        item[k] = item[k].isoformat()
+                recent_emails.append(item)
+
+            tl_res = await session.execute(
+                text(
+                    """
+                    SELECT u.id, u.full_name, u.email, u.role, u.linkedin_identity_name, u.is_active,
+                           COUNT(DISTINCT d.id) AS drafts_created,
+                           COUNT(DISTINCT p.id) FILTER (WHERE p.status = 'published') AS published_count,
+                           COUNT(DISTINCT p.id) FILTER (WHERE p.status = 'failed') AS failed_count,
+                           MAX(p.published_at) AS last_posted_at
+                    FROM users u
+                    LEFT JOIN post_drafts d ON d.created_by_user_id = u.id
+                    LEFT JOIN post_publications p ON p.draft_id = d.id
+                        AND (p.owner_user_id = u.id OR (u.role = 'admin' AND p.is_central_mirror = TRUE))
+                    GROUP BY u.id
+                    ORDER BY u.id ASC
+                    """
+                )
+            )
+            for r in tl_res.mappings().all():
+                item = dict(r)
+                item["cookie_connected"] = bool(
+                    item.get("linkedin_identity_name")
+                    and (SESSIONS_COOKIE_DIR / f"{item['linkedin_identity_name']}.cookies.json").exists()
+                )
+                if item.get("last_posted_at"):
+                    item["last_posted_at"] = item["last_posted_at"].isoformat()
+                tl_summary.append(item)
+
+        pub_where = "" if is_admin else "WHERE d.created_by_user_id = :uid"
+        pub_params = {} if is_admin else {"uid": uid}
+        p_res = await session.execute(
+            text(
+                f"""
+                SELECT
+                    COUNT(DISTINCT d.id) AS total_drafts,
+                    COUNT(DISTINCT d.id) FILTER (WHERE d.status = 'published') AS drafts_published,
+                    COUNT(DISTINCT d.id) FILTER (WHERE d.status IN ('awaiting_approval', 'generating_image', 'approved', 'publishing')) AS drafts_pending,
+                    COUNT(DISTINCT d.id) FILTER (WHERE d.status = 'failed') AS drafts_failed,
+                    COUNT(DISTINCT d.id) FILTER (WHERE d.status = 'published' AND (d.image_status = 'fallback_text' OR p.used_text_fallback = TRUE)) AS drafts_text_fallback,
+                    COUNT(p.id) AS total_dispatches,
+                    COUNT(p.id) FILTER (WHERE p.status = 'published') AS dispatches_published,
+                    COUNT(p.id) FILTER (WHERE p.status = 'queued') AS dispatches_queued,
+                    COUNT(p.id) FILTER (WHERE p.status = 'failed') AS dispatches_failed
+                FROM post_drafts d
+                LEFT JOIN post_publications p ON p.draft_id = d.id
+                {pub_where}
+                """
+            ),
+            pub_params,
+        )
+        p_row = p_res.mappings().first()
+        post_metrics = {k: int(v or 0) for k, v in dict(p_row).items()} if p_row else {}
+
+        tl_where = "" if is_admin else "WHERE d.created_by_user_id = :uid"
+        act_res = await session.execute(
+            text(
+                f"""
+                SELECT p.id, p.draft_id AS post_draft_id, p.target_identity AS target_identity_name,
+                       p.is_central_mirror, p.status, p.used_text_fallback,
+                       p.published_url AS linkedin_post_url, p.error AS error_message,
+                       p.published_at, p.queued_at AS created_at,
+                       d.pillar, d.source_channel, d.user_prompt, d.image_status, d.created_by_user_id,
+                       COALESCE(u.full_name, CASE WHEN d.source_channel IN ('email', 'email_jd') THEN COALESCE(e.sender_name, 'Mail Auto-Post') ELSE 'System' END) AS actor_name,
+                       u.role AS actor_role,
+                       e.sender_name AS mail_sender_name, e.sender_email AS mail_sender_email, e.subject AS mail_subject
+                FROM post_publications p
+                JOIN post_drafts d ON d.id = p.draft_id
+                LEFT JOIN users u ON u.id = d.created_by_user_id
+                LEFT JOIN jd_emails e ON e.id = d.jd_email_id
+                {tl_where}
+                ORDER BY COALESCE(p.published_at, p.queued_at) DESC, p.id DESC
+                LIMIT 60
+                """
+            ),
+            pub_params,
+        )
+        timeline = []
+        for r in act_res.mappings().all():
+            item = dict(r)
+            for k in ("published_at", "created_at"):
+                if item.get(k):
+                    item[k] = item[k].isoformat()
+            timeline.append(item)
+
+        day_res = await session.execute(
+            text(
+                f"""
+                SELECT to_char(COALESCE(p.published_at, d.created_at) AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS day,
+                       COUNT(DISTINCT d.id) AS total_posts,
+                       COUNT(DISTINCT d.id) FILTER (WHERE d.status = 'published') AS published_posts,
+                       COUNT(DISTINCT d.id) FILTER (WHERE d.status = 'published' AND (d.image_status = 'fallback_text' OR p.used_text_fallback = TRUE)) AS fallback_posts
+                FROM post_drafts d
+                LEFT JOIN post_publications p ON p.draft_id = d.id
+                {tl_where}
+                GROUP BY 1
+                ORDER BY 1 DESC
+                LIMIT 14
+                """
+            ),
+            pub_params,
+        )
+        daily_posts = [dict(r) for r in day_res.mappings().all()]
+
+    return {
+        "role": user.get("role"),
+        "app_edition": os.getenv("APP_EDITION", "full").strip().lower() or "full",
+        "mail_metrics": mail_metrics if is_admin else None,
+        "post_metrics": post_metrics,
+        "daily_posts": list(reversed(daily_posts)),
+        "tl_summary": tl_summary if is_admin else [],
+        "recent_emails": recent_emails if is_admin else [],
+        "timeline": timeline,
+    }
 
 
 def _chatgpt_worker_url() -> str:
@@ -1979,8 +2523,9 @@ async def api_chatgpt_login_code(payload: ChatGPTVerifyCodeRequest) -> dict[str,
 
 
 @app.post("/api/image-provider")
-async def api_switch_image_provider(payload: ImageProviderSwitchRequest) -> dict[str, Any]:
+async def api_switch_image_provider(request: Request, payload: ImageProviderSwitchRequest) -> dict[str, Any]:
     """Switch active image provider or trigger rollback kill-switch without code deployment."""
+    _require_admin(request)
     if payload.provider_name is not None:
         set_active_image_provider(payload.provider_name)
         _upsert_env_key("IMAGE_PROVIDER", payload.provider_name)
@@ -2087,8 +2632,9 @@ async def get_free_lab_state() -> dict[str, Any]:
 
 
 @app.post("/api/free-lab/run")
-async def run_free_lab(payload: FreeLabRunRequest) -> dict[str, Any]:
+async def run_free_lab(request: Request, payload: FreeLabRunRequest) -> dict[str, Any]:
     """Enqueue an isolated StealthBrowser scrape test without touching Apify or PostgreSQL."""
+    _require_admin(request)
     kind = "profile" if payload.action == "profile" else "search"
     try:
         chosen_identity, _ = pick_healthy_scraper_identity(
@@ -2237,8 +2783,9 @@ async def api_get_scraper_config() -> dict[str, Any]:
 
 
 @app.put("/api/scraper/config")
-async def api_update_scraper_config(payload: ScraperConfigUpdateRequest) -> dict[str, Any]:
+async def api_update_scraper_config(request: Request, payload: ScraperConfigUpdateRequest) -> dict[str, Any]:
     """Update scraper provider and Oracle Cloud safety guardrails in Redis."""
+    _require_admin(request)
     updates = payload.model_dump(exclude_none=True)
     cfg = save_scraper_config(updates)
     if "provider" in updates:
@@ -2269,6 +2816,7 @@ async def api_unlock_scraper_identity(identity_name: str) -> dict[str, Any]:
 
 @app.get("/api/export")
 async def export_structured_data(
+    request: Request,
     dataset: str = Query("contacts", pattern="^(contacts|leads|all)$"),
     format: str = Query("csv", pattern="^(csv|xlsx|pdf|json)$"),
     q: Optional[str] = Query(None),
@@ -2276,6 +2824,7 @@ async def export_structured_data(
     record_type: Optional[str] = Query(None),
 ) -> Response:
     """Download real extracted Contacts and/or Leads & Posts data as CSV, Excel, PDF, or JSON."""
+    _require_admin(request)
     async with get_async_session() as session:
         contacts_rows = (
             await fetch_contacts_dataset(session, query=q, record_type=record_type, limit=2000)
@@ -3440,15 +3989,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <div class="brand">
             <div class="brand-mark"><img src="/static/zodiac-logo.webp" alt="Zodiac HR Consultants" /></div>
             <div>
-              <h1>Zodiac HR SaaS</h1>
-              <p>B2B Lead Intelligence</p>
+              <h1 id="brand-title">Zodiac HR SaaS</h1>
+              <p id="brand-sub">B2B Lead Intelligence</p>
             </div>
           </div>
           <button type="button" class="theme-toggle mobile-only" onclick="toggleTheme()" aria-label="Toggle theme">&#9728;</button>
         </div>
 
         <nav class="nav" aria-label="Primary sections">
-          <div class="sidebar-section-lbl">Growth &amp; Pipeline</div>
+          <div id="nav-grp-growth" class="sidebar-section-lbl">Growth &amp; Pipeline</div>
           <button id="nav-leads" class="active" onclick="goTab('leads')">
             <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>Buyer Leads</span>
             <span id="nav-leads-cnt" class="nav-count">0</span>
@@ -3456,6 +4005,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <button id="nav-post" onclick="goTab('post')">
             <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 8h10M7 12h6M7 16h8"/></svg>Post Studio</span>
             <span id="nav-post-cnt" class="nav-count">0</span>
+          </button>
+          <button id="nav-job-analytics" onclick="goTab('job-analytics')">
+            <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>Job &amp; Mail Analytics</span>
+          </button>
+          <button id="nav-team-mail" onclick="goTab('team-mail')">
+            <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16v16H4z"/><path d="M4 6l8 6 8-6"/></svg>Team &amp; Mail Config</span>
           </button>
           <button id="nav-contacts" onclick="goTab('contacts')">
             <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>Contacts</span>
@@ -3465,7 +4020,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3h18v18H3zM3 9h18M9 21V9"/></svg>Data Sheet</span>
           </button>
 
-          <div class="sidebar-section-lbl">Trial &amp; Settings</div>
+          <div class="sidebar-section-lbl">Workspace &amp; Settings</div>
           <button id="nav-free-lab" onclick="goTab('free-lab')">
             <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3h6v4l4 9a2 2 0 0 1-1.8 3H6.8A2 2 0 0 1 5 16l4-9V3z"/></svg>Free Lab</span>
             <span class="nav-count">Trial</span>
@@ -3480,6 +4035,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="sidebar-footer">
+        <span id="user-role-pill" class="status-pill status-neutral" style="justify-content:center;">Loading user...</span>
         <span id="li-badge" class="status-pill status-neutral" style="justify-content:center;">Checking LinkedIn...</span>
         <button id="theme-toggle" type="button" class="theme-toggle" style="justify-content:center; width:100%;" onclick="toggleTheme()" aria-label="Toggle dark mode">Dark Mode</button>
         <button type="button" class="theme-toggle" style="justify-content:center; width:100%;" onclick="logoutDashboard()" aria-label="Sign out">Sign Out</button>
@@ -3491,7 +4047,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div id="header-inner" class="header-inner">
           <div style="font-size:13px; font-weight:650; color:var(--text-secondary);" id="topbar-crumb">Growth &amp; Pipeline / Buyer Leads</div>
           <div class="row">
-            <span class="status-pill status-ok">Engine: Apify Safe Mode</span>
+            <span id="topbar-engine-pill" class="status-pill status-ok">Engine: Apify Safe Mode</span>
             <button type="button" class="btn sec sm" onclick="refreshState()">Refresh Data</button>
           </div>
         </div>
@@ -3672,11 +4228,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <h2 class="section-title">HR Post Studio &amp; Harness Memory</h2>
           <p class="section-sub">Plan daily LinkedIn job &amp; hiring posts from a prompt (or Telegram <code>/post</code>), scrub AI tells, and publish only on your approval.</p>
         </div>
-        <div class="row">
+        <div id="ps-admin-gates" class="row">
           <button id="btn-image-gate" class="btn sec" onclick="toggleImageGate()">Post Images: OFF (Text Only)</button>
           <button id="btn-posting-gate" class="btn sec" onclick="togglePostingGate()">Posting: OFF (Safe Mode)</button>
           <button class="btn sec sm" onclick="refreshState()">Refresh</button>
         </div>
+      </div>
+
+      <div id="ps-tl-mirror-note" class="card hidden" style="padding: 12px 16px; border-color: var(--accent);">
+        <div style="font-size: 13px; font-weight: 600;">Personal LinkedIn + Central Mirror Active</div>
+        <div class="hint" style="margin: 2px 0 0;">Every post and poster you create here generates <strong>once</strong> and dispatches to both your personal LinkedIn account and the centralized corporate LinkedIn account automatically (if image fails, clean text-only posts without stopping).</div>
       </div>
 
       <div class="card">
@@ -3712,14 +4273,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
 
         <div class="row" style="justify-content: space-between;">
-          <span class="hint" style="margin: 0;">Telegram commands: <code>/post &lt;brief&gt;</code> &bull; <code>/find</code> &bull; <code>/status</code> &bull; <code>/approve &lt;id&gt;</code></span>
+          <span id="ps-tg-hint" class="hint" style="margin: 0;">Telegram commands: <code>/post &lt;brief&gt;</code> &bull; <code>/find</code> &bull; <code>/status</code> &bull; <code>/approve &lt;id&gt;</code></span>
           <button id="btn-ps-plan" class="btn" onclick="planSocialPost()">Plan &amp; Humanize Post</button>
         </div>
       </div>
 
       <div id="ps-drafts-list"></div>
 
-      <div class="card" style="margin-top: 16px;">
+      <div id="ps-memory-card" class="card" style="margin-top: 16px;">
         <div class="card-header">
           <div>
             <h2>Harness Memory (Learns From Your Edits)</h2>
@@ -3864,7 +4425,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           </div>
           <div id="li-profile-detail" class="hint" style="margin: 0 0 10px;"></div>
           <div id="reconnect-box" class="hidden" style="padding-top: 12px; border-top: 1px solid var(--border);">
-            <div style="margin-bottom: 10px;">
+            <div id="li-role-wrap" style="margin-bottom: 10px;">
               <label for="li-role-select">Account Role (Keep Outreach &amp; Scraping Separate)</label>
               <select id="li-role-select" onchange="onLinkedInRoleChange()">
                 <option value="outreach">Main Outreach &amp; Posting Account (bd-bot-1)</option>
@@ -3919,7 +4480,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             </div>
           </div>
           <div id="verify-msg" class="hint" style="margin: 8px 0 0;"></div>
-          <div style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
+          <div id="setup-connect-toggle" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
             <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer; font-weight: 500;">
               <input id="opt-send-connect" type="checkbox" style="width:auto;" onchange="toggleConnectMode()" />
               <span>Send LinkedIn connection requests during outreach (keep unchecked for comments only)</span>
@@ -3927,7 +4488,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div class="card">
+        <div id="setup-admin-cards" style="display:contents;">
+        <div id="setup-card-clients" class="card">
           <h2>2. Past Clients You Have Placed</h2>
           <p class="hint">The AI uses these real placement examples to write credible replies tailored to your experience.</p>
           <div class="grid-2">
@@ -3950,7 +4512,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div class="card">
+        <div id="setup-card-whatsapp" class="card">
           <div class="card-header">
             <div>
               <h2>3. WhatsApp Command Bot (Direct Chat Control)</h2>
@@ -3999,7 +4561,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             </div>
           </div>
         </div>
-        <div class="card">
+        <div id="setup-card-chatgpt" class="card">
           <div class="card-header">
             <div>
               <h2>4. ChatGPT Image Worker (Zero-API Poster Artwork)</h2>
@@ -4059,6 +4621,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
             <div id="cgpt-login-msg" class="hint" style="margin-top: 8px;"></div>
           </div>
+        </div>
         </div>
       </div>
     </section>
@@ -4264,6 +4827,147 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <pre id="fl-profile-raw" class="hidden" style="margin-top:12px; padding:12px; border-radius:8px; background:var(--soft); font-size:11.5px; overflow:auto; max-height:320px;"></pre>
       </div>
     </section>
+
+    <!-- TAB 7: LIVE JOB & MAIL ANALYTICS (Zero Mock Data) -->
+    <section id="tab-job-analytics" class="hidden">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Job Automation &amp; Mail Analytics</h2>
+          <p id="ja-sub" class="section-sub">Live database telemetry: JD email ingestion, deduplication, Team Lead posting timestamps, and centralized mirror dispatches.</p>
+        </div>
+        <div class="row">
+          <button id="ja-poll-btn" class="btn sec sm" onclick="pollMailNow()">Poll JD Inbox Now</button>
+          <button class="btn sec sm" onclick="loadJobAnalytics()">Refresh Analytics</button>
+        </div>
+      </div>
+
+      <div id="ja-mail-cards" class="stats" style="margin-bottom: 16px;"></div>
+      <div id="ja-post-cards" class="stats" style="margin-bottom: 16px;"></div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Daily Job Posts &amp; Fallbacks (Last 14 Days)</h2>
+            <p class="hint" style="margin-bottom:0;">Hover or focus any day bar for live published vs text-fallback breakdown.</p>
+          </div>
+          <span id="ja-chart-readout" class="status-pill status-neutral">Live SQL Feed</span>
+        </div>
+        <div id="ja-daily-chart" style="display:flex; align-items:flex-end; gap:6px; height:120px; padding:12px 6px 6px; border-bottom:1px solid var(--border);"></div>
+        <div id="ja-daily-labels" style="display:flex; justify-content:space-between; font-size:11px; color:var(--muted); margin-top:6px;"></div>
+      </div>
+
+      <div id="ja-tl-card" class="card">
+        <div class="card-header">
+          <div>
+            <h2>Team Lead Activity &amp; Publish Breakdown</h2>
+            <p class="hint" style="margin-bottom:0;">Each Team Lead's isolated LinkedIn connection status, drafts, published count, and last posted time.</p>
+          </div>
+        </div>
+        <div id="ja-tl-table"></div>
+      </div>
+
+      <div id="ja-mail-card" class="card">
+        <div class="card-header">
+          <div>
+            <h2>Inbound JD Email Ledger (Sender Name &amp; Deduplication)</h2>
+            <p class="hint" style="margin-bottom:0;">Every email scanned from the JD inbox: sender name, JD classification, duplicate check, and LinkedIn post outcome.</p>
+          </div>
+        </div>
+        <div id="ja-mail-table"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Publication Dispatch Timeline</h2>
+            <p class="hint" style="margin-bottom:0;">Exact timestamps and outcomes for personal LinkedIn posts and centralized mirror posts.</p>
+          </div>
+        </div>
+        <div id="ja-timeline-table"></div>
+      </div>
+    </section>
+
+    <!-- TAB 8: TEAM LEADS & MAIL CONFIG (Admin Only) -->
+    <section id="tab-team-mail" class="hidden">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Team Leads &amp; Automated JD Mailbox</h2>
+          <p class="section-sub">Create isolated Team Lead accounts (each connects their own LinkedIn) and configure the dedicated IMAP inbox for hands-free JD auto-posting.</p>
+        </div>
+      </div>
+
+      <div class="grid-2" style="align-items:start;">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>1. Team Lead Accounts</h2>
+              <p class="hint" style="margin-bottom:0;">TLs only see their own job posts, analytics, and personal LinkedIn setup. Their approved posts also mirror to your central corporate LinkedIn without extra AI generation.</p>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div><label>Full Name</label><input id="tm-user-name" placeholder="e.g. Priya Sharma" /></div>
+            <div><label>Login Email</label><input id="tm-user-email" type="email" placeholder="priya@zodiachr.in" /></div>
+            <div><label>Password</label><input id="tm-user-pass" type="password" placeholder="Min 6 chars" /></div>
+            <div>
+              <label>Role</label>
+              <select id="tm-user-role">
+                <option value="tl">Team Lead (Personal LinkedIn + Central Mirror)</option>
+                <option value="admin">Admin (Full Access)</option>
+              </select>
+            </div>
+          </div>
+          <div class="row" style="margin-bottom: 14px;">
+            <button type="button" class="btn sm" onclick="createTeamLeadUser()">Create Account</button>
+          </div>
+          <div id="tm-users-table"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>2. Dedicated JD Email Inbox (IMAP)</h2>
+              <p class="hint" style="margin-bottom:0;">Polled automatically every 2 minutes. Genuine JD emails are deduplicated, formatted, poster-generated (or text-only if image fails), and posted cleanly.</p>
+            </div>
+            <span id="tm-mail-badge" class="status-pill status-neutral">Not Configured</span>
+          </div>
+          <div class="grid-2">
+            <div><label>IMAP Host</label><input id="tm-imap-host" placeholder="imap.gmail.com" /></div>
+            <div><label>IMAP Port</label><input id="tm-imap-port" type="number" value="993" /></div>
+            <div><label>Mailbox Email / Username</label><input id="tm-imap-user" placeholder="jobs@yourcompany.com" /></div>
+            <div><label>App Password</label><input id="tm-imap-pass" type="password" placeholder="Leave blank to keep existing password" /></div>
+            <div><label>IMAP Folder</label><input id="tm-imap-folder" value="INBOX" /></div>
+            <div style="display:flex; flex-direction:column; gap:8px; justify-content:center; padding-top:16px;">
+              <label style="display:flex; align-items:center; gap:6px; margin:0; font-weight:500;"><input id="tm-mail-enabled" type="checkbox" style="width:auto;" /> Enable Auto-Polling</label>
+              <label style="display:flex; align-items:center; gap:6px; margin:0; font-weight:500;"><input id="tm-mail-autopublish" type="checkbox" checked style="width:auto;" /> Auto-Publish JD Emails</label>
+              <label style="display:flex; align-items:center; gap:6px; margin:0; font-weight:500;"><input id="tm-mail-withimg" type="checkbox" checked style="width:auto;" /> Generate Branded Poster (with Text Fallback)</label>
+            </div>
+          </div>
+          <div class="row" style="margin-bottom: 14px;">
+            <button type="button" class="btn sm" onclick="saveMailConfig()">Save Mail Settings</button>
+            <button type="button" class="btn sec sm" onclick="testMailConnection()">Test IMAP Connection</button>
+            <button type="button" class="btn sec sm" onclick="pollMailNow()">Poll Inbox Now</button>
+          </div>
+          <div id="tm-mail-msg" class="hint" style="margin-bottom: 12px;"></div>
+
+          <div style="padding-top:12px; border-top:1px dashed var(--border);">
+            <h3 style="margin:0 0 6px; font-size:13.5px;">Test JD Email Classification &amp; Deduplication</h3>
+            <div class="grid-2">
+              <div><label>Sender Name</label><input id="tm-test-sname" placeholder="Rahul Verma (HR Client)" /></div>
+              <div><label>Sender Email</label><input id="tm-test-semail" placeholder="rahul@acme.com" /></div>
+            </div>
+            <label>Email Subject</label>
+            <input id="tm-test-subject" placeholder="Urgent Requirement: Senior React Developer - Pune" style="margin-bottom:8px;" />
+            <label>Email Body</label>
+            <textarea id="tm-test-body" style="min-height:80px; margin-bottom:8px;" placeholder="Paste full job description email content here..."></textarea>
+            <div class="row" style="justify-content:space-between;">
+              <span class="hint" style="margin:0;">Processed automatically using your saved Mail Config above (Poster + Text Fallback).</span>
+              <button type="button" class="btn sec sm" onclick="runIngestMailTest()">Analyze &amp; Ingest Test Email</button>
+            </div>
+            <div id="tm-test-result" class="hint" style="margin-top:8px;"></div>
+          </div>
+        </div>
+      </div>
+    </section>
       </div>
     </div>
   </div>
@@ -4307,26 +5011,98 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     function goTab(tab) {
       activeTab = tab;
-      document.querySelector('.shell').classList.toggle('wide', tab === 'data');
-      document.getElementById('header-inner').classList.toggle('wide', tab === 'data');
+      document.querySelector('.shell').classList.toggle('wide', tab === 'data' || tab === 'job-analytics');
+      document.getElementById('header-inner').classList.toggle('wide', tab === 'data' || tab === 'job-analytics');
       const crumbs = {
         'leads': 'Growth & Pipeline / HR Buyer Leads',
-        'post': 'Growth & Pipeline / Post Studio',
+        'post': 'Job Automation / Post Studio',
+        'job-analytics': 'Job Automation / Live Analytics & Mail',
+        'team-mail': 'Workspace / Team Leads & JD Mailbox',
         'contacts': 'Growth & Pipeline / Decision-Maker Contacts',
         'data': 'Growth & Pipeline / Spreadsheet & Export',
         'free-lab': 'Trial & Settings / Free Scraper Lab (Trial)',
-        'setup': 'Trial & Settings / Workspace Setup',
+        'setup': 'Workspace & Settings / LinkedIn Setup',
         'activity': 'Trial & Settings / Activity & Alerts',
       };
       const cr = document.getElementById('topbar-crumb');
       if (cr) cr.textContent = crumbs[tab] || 'Zodiac HR SaaS';
-      ['leads', 'post', 'contacts', 'data', 'free-lab', 'setup', 'activity'].forEach(t => {
-        document.getElementById('nav-' + t).className = (t === tab ? 'active' : '');
-        document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
+      ['leads', 'post', 'job-analytics', 'team-mail', 'contacts', 'data', 'free-lab', 'setup', 'activity'].forEach(t => {
+        const navBtn = document.getElementById('nav-' + t);
+        const tabEl = document.getElementById('tab-' + t);
+        if (navBtn) navBtn.classList.toggle('active', t === tab);
+        if (tabEl) tabEl.classList.toggle('hidden', t !== tab);
       });
       if (tab === 'data') renderDataSheet();
+      if (tab === 'job-analytics') loadJobAnalytics();
+      if (tab === 'team-mail') loadTeamAndMail();
       if (tab === 'free-lab') { renderFreeLabQuickQueries(); loadFreeLabState(); loadScraperGuard(); }
-      if (tab === 'setup') { refreshWaBot(); refreshChatGPTStatus(); }
+      if (tab === 'setup' && (!state || !state.user || state.user.role === 'admin')) {
+        refreshWaBot(); refreshChatGPTStatus();
+      }
+    }
+
+    function applyEditionAndRole(s) {
+      const user = s.user || { role: 'admin', full_name: 'Admin' };
+      const isAdmin = user.role === 'admin';
+      const isPoster = String(s.app_edition || 'full') === 'poster';
+
+      const rolePill = document.getElementById('user-role-pill');
+      if (rolePill) {
+        rolePill.textContent = `${isAdmin ? 'Admin' : 'Team Lead'} · ${user.full_name || user.email || ''}`;
+        rolePill.className = 'status-pill ' + (isAdmin ? 'status-ok' : 'status-neutral');
+      }
+      const brandTitle = document.getElementById('brand-title');
+      const brandSub = document.getElementById('brand-sub');
+      const enginePill = document.getElementById('topbar-engine-pill');
+      if (isPoster) {
+        document.title = 'Zodiac LinkedIn Job Automation';
+        if (brandTitle) brandTitle.textContent = 'Zodiac Job Poster';
+        if (brandSub) brandSub.textContent = isAdmin ? 'Mail JD & Team Automation' : 'Team Lead Job Posting';
+        if (enginePill) enginePill.textContent = isAdmin ? 'Edition: Job Automation' : 'Personal + Central Mirror';
+      } else if (!isAdmin) {
+        if (brandSub) brandSub.textContent = 'Team Lead Posting Portal';
+        if (enginePill) enginePill.textContent = 'Personal + Central Mirror';
+      }
+
+      const hideScraper = isPoster || !isAdmin;
+      ['leads', 'contacts', 'data', 'free-lab', 'activity'].forEach(t => {
+        const nb = document.getElementById('nav-' + t);
+        if (nb) nb.classList.toggle('hidden', hideScraper);
+      });
+      const navGrp = document.getElementById('nav-grp-growth');
+      if (navGrp) navGrp.textContent = hideScraper ? 'Job Automation' : 'Growth & Pipeline';
+      const tmNav = document.getElementById('nav-team-mail');
+      if (tmNav) tmNav.classList.toggle('hidden', !isAdmin);
+
+      // Team Lead workspace isolation inside Setup & Post Studio
+      const hideIfTL = [
+        'ps-admin-gates', 'ps-memory-card', 'ps-tg-hint',
+        'setup-admin-cards', 'li-role-wrap', 'setup-connect-toggle',
+        'ja-poll-btn', 'ja-tl-card', 'ja-mail-card', 'ja-mail-cards',
+      ];
+      hideIfTL.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.classList.toggle('hidden', !isAdmin);
+      });
+      const tlNote = document.getElementById('ps-tl-mirror-note');
+      if (tlNote) tlNote.classList.toggle('hidden', isAdmin);
+
+      if (isPoster && isAdmin) {
+        // Hide lead-gen only cards inside Setup for Job Poster Edition
+        ['setup-card-clients', 'setup-card-whatsapp'].forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.classList.add('hidden');
+        });
+      }
+
+      if (!window.__initTabDone) {
+        window.__initTabDone = true;
+        if (!isAdmin) {
+          goTab('post');
+        } else if (isPoster) {
+          goTab('job-analytics');
+        }
+      }
     }
 
     function setFilter(f) {
@@ -4460,6 +5236,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       try {
         const s = await api('/api/state');
         state = s;
+        applyEditionAndRole(s);
 
         const liOk = s.flags.cookie_connected;
         const prof = s.flags.linkedin_profile || {};
@@ -4567,6 +5344,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         renderDataSheet();
         renderClients(s.clients || []);
         renderActivity(s.actions || [], s.replies || [], s.audit_log || []);
+        if (activeTab === 'job-analytics') loadJobAnalytics();
       } catch (e) {
         notify('Could not refresh: ' + e.message);
       }
@@ -5296,17 +6074,42 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             const withImg = Boolean(d.with_image);
             const imgReady = withImg && d.image_status === 'ready' && Boolean(d.image_path);
             const imgGenerating = withImg && (d.status === 'generating_image' || d.image_status === 'queued' || d.image_status === 'generating');
-            const imgBlocked = withImg && !imgReady;
+            const allowFallback = d.allow_text_fallback !== false;
+            const imgBlocked = withImg && imgGenerating;
             const arch = (d.poster_spec_json && d.poster_spec_json.archetype) ? d.poster_spec_json.archetype : '';
+            const pubs = Array.isArray(d.publications) ? d.publications : [];
+            const senderName = d.jd_sender_name || d.mail_sender_name || '';
+            const senderEmail = d.jd_sender_email || d.mail_sender_email || '';
+            const senderLine = senderName || senderEmail
+              ? `<div class="hint" style="margin:3px 0 0;">From Mail: <strong>${esc(senderName || senderEmail)}</strong> ${senderEmail ? `&lt;${esc(senderEmail)}&gt;` : ''}</div>`
+              : '';
+            const creatorBadge = d.author_name
+              ? `<span class="status-pill status-neutral">${esc(d.author_name)}</span>`
+              : '';
+            const fallbackBadge = (d.image_status === 'fallback_text' || pubs.some(p => p.used_text_fallback))
+              ? '<span class="status-pill status-warn">Text Fallback Active</span>'
+              : '';
             return `
               <div class="lead">
                 <div class="lead-head">
                   <div>
                     <div class="lead-name">Post #${d.id} &mdash; ${esc(d.pillar || 'job_opening')} <span class="hint" style="display:inline;">(${esc(d.source_channel || 'web')} &bull; ${esc(d.chosen_formula || '')}${withImg ? ' &bull; Poster' + (arch ? ': ' + esc(arch) : '') : ''})</span></div>
                     <div class="lead-role">Brief: ${esc((d.user_prompt || '').slice(0, 140))}</div>
+                    ${senderLine}
                   </div>
-                  ${postStatusBadge(d.status)}
+                  <div class="row">${creatorBadge}${fallbackBadge}${postStatusBadge(d.status)}</div>
                 </div>
+
+                ${pubs.length ? `
+                  <div class="row" style="margin-bottom:8px; gap:6px;">
+                    ${pubs.map(p => {
+                      const pLbl = p.is_central_mirror ? `Central (${p.target_identity})` : `Personal (${p.target_identity})`;
+                      const pCls = p.status === 'published' ? 'status-ok' : (p.status === 'failed' ? 'status-err' : (p.status === 'queued' || p.status === 'publishing' ? 'status-warn' : 'status-neutral'));
+                      const lnk = p.published_url ? ` <a href="${esc(p.published_url)}" target="_blank" rel="noopener" style="text-decoration:underline; margin-left:4px;">Open</a>` : '';
+                      return `<span class="status-pill ${pCls}" title="${esc(p.error || '')}">${esc(pLbl)}: ${esc(p.status)}${p.used_text_fallback ? ' (text)' : ''}${lnk}</span>`;
+                    }).join('')}
+                  </div>
+                ` : ''}
 
                 ${withImg ? `
                   <div class="draft-box" style="margin-bottom: 10px;">
@@ -5327,7 +6130,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                     ` : imgGenerating ? `
                       <div class="hint" style="margin:0;">ChatGPT worker is generating artwork &amp; composing your Zodiac poster. Refreshing automatically...</div>
                     ` : `
-                      <div style="color: var(--err-text); font-size: 12px;">Poster image not ready (${esc(d.image_status || 'failed')}). Click <strong>Regen Image</strong> before approving.</div>
+                      <div style="color: var(--warn-text); font-size: 12px;">Poster image unavailable (${esc(d.image_status || 'failed')}). ${allowFallback ? 'Approving will automatically post as <strong>clean text-only</strong> so production never stops (or click <strong>Regen Image</strong>).' : 'Click <strong>Regen Image</strong> before approving.'}</div>
                     `}
                   </div>
                 ` : ''}
@@ -6102,13 +6905,291 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    function fmtTs(iso) {
+      if (!iso) return '—';
+      try {
+        return new Date(iso).toLocaleString('en-IN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      } catch (_) {
+        return String(iso).slice(0, 16).replace('T', ' ');
+      }
+    }
+
+    async function loadJobAnalytics() {
+      try {
+        const d = await api('/api/analytics/jobs-dashboard');
+        const isAdmin = d.role === 'admin';
+        const mm = d.mail_metrics || {};
+        const pm = d.post_metrics || {};
+
+        const mailCards = document.getElementById('ja-mail-cards');
+        if (mailCards && isAdmin) {
+          mailCards.innerHTML = [
+            { val: mm.total_received || 0, lbl: 'Total Mail Received', sub: `${mm.non_jd_ignored || 0} non-JD ignored` },
+            { val: mm.jd_detected || 0, lbl: 'JD Emails Detected', sub: 'Classified hiring JDs' },
+            { val: mm.duplicates_skipped || 0, lbl: 'Duplicates Skipped', sub: '30-day dedupe shield' },
+            { val: mm.posted_total || 0, lbl: 'JD Auto-Posted', sub: `${mm.posted_with_image || 0} poster · ${mm.posted_text_fallback || 0} text fallback` },
+            { val: (mm.remaining_queue || 0) + ' / ' + (mm.failed_count || 0), lbl: 'Remaining / Failed', sub: 'In queue vs failed' },
+          ].map(c => `
+            <div class="stat">
+              <div class="stat-val">${esc(c.val)}</div>
+              <div class="stat-lbl">${esc(c.lbl)}</div>
+              <div class="hint" style="margin:3px 0 0; font-size:11px;">${esc(c.sub)}</div>
+            </div>
+          `).join('');
+        }
+
+        const postCards = document.getElementById('ja-post-cards');
+        if (postCards) {
+          postCards.innerHTML = [
+            { val: pm.total_drafts || 0, lbl: isAdmin ? 'Total Job Posts' : 'My Job Posts', sub: `${pm.drafts_pending || 0} awaiting / queued` },
+            { val: pm.drafts_published || 0, lbl: 'Published Jobs', sub: `${pm.drafts_text_fallback || 0} published text-fallback` },
+            { val: pm.dispatches_published || 0, lbl: 'LinkedIn Dispatches', sub: `${pm.dispatches_queued || 0} queued · ${pm.dispatches_failed || 0} failed` },
+          ].map(c => `
+            <div class="stat">
+              <div class="stat-val">${esc(c.val)}</div>
+              <div class="stat-lbl">${esc(c.lbl)}</div>
+              <div class="hint" style="margin:3px 0 0; font-size:11px;">${esc(c.sub)}</div>
+            </div>
+          `).join('');
+        }
+
+        const chartEl = document.getElementById('ja-daily-chart');
+        const lblEl = document.getElementById('ja-daily-labels');
+        const roEl = document.getElementById('ja-chart-readout');
+        const days = d.daily_posts || [];
+        if (chartEl && lblEl) {
+          if (!days.length) {
+            chartEl.innerHTML = '<div class="hint" style="margin:auto;">No job posts recorded in database yet.</div>';
+            lblEl.innerHTML = '';
+          } else {
+            const maxVal = Math.max(1, ...days.map(x => Number(x.total_posts || 0)));
+            chartEl.innerHTML = days.map((x, idx) => {
+              const tot = Number(x.total_posts || 0);
+              const pub = Number(x.published_posts || 0);
+              const fb = Number(x.fallback_posts || 0);
+              const h = tot > 0 ? Math.max(14, Math.round((tot / maxVal) * 100)) : 8;
+              const col = pub > 0 ? 'var(--accent)' : 'var(--accent2)';
+              return `<button type="button" data-idx="${idx}" class="bento-bar" style="flex:1; min-width:14px; height:${h}%; background:${col}; border:0; border-radius:6px 6px 2px 2px; cursor:pointer;" aria-label="${esc(x.day)}: ${pub} published of ${tot}"></button>`;
+            }).join('');
+            lblEl.innerHTML = `<span>${esc(days[0].day)}</span><span>${esc(days[days.length - 1].day)}</span>`;
+            chartEl.querySelectorAll('.bento-bar').forEach(btn => {
+              const row = days[Number(btn.dataset.idx)];
+              const show = () => {
+                if (roEl) roEl.textContent = `${row.day} · ${row.published_posts} published (${row.fallback_posts} text fallback) / ${row.total_posts} created`;
+              };
+              btn.addEventListener('pointerenter', show);
+              btn.addEventListener('focus', show);
+            });
+          }
+        }
+
+        const tlTbl = document.getElementById('ja-tl-table');
+        if (tlTbl && isAdmin) {
+          const rows = d.tl_summary || [];
+          tlTbl.innerHTML = !rows.length
+            ? '<div class="empty">No users found.</div>'
+            : '<div class="table-wrap"><table class="ds-table"><thead><tr><th>Member</th><th>Role</th><th>LinkedIn Session</th><th>Posts Created</th><th>Published</th><th>Failed</th><th>Last Posted</th></tr></thead><tbody>' +
+              rows.map(u => `
+                <tr>
+                  <td><strong>${esc(u.full_name)}</strong><div class="hint" style="margin:2px 0 0;">${esc(u.email)}</div></td>
+                  <td><span class="status-pill ${u.role === 'admin' ? 'status-ok' : 'status-neutral'}">${esc(u.role)}</span></td>
+                  <td><span class="status-pill ${u.cookie_connected ? 'status-ok' : 'status-warn'}">${u.cookie_connected ? esc(u.linkedin_identity_name) : 'Not Connected'}</span></td>
+                  <td>${u.drafts_created || 0}</td>
+                  <td><strong>${u.published_count || 0}</strong></td>
+                  <td>${u.failed_count || 0}</td>
+                  <td>${esc(fmtTs(u.last_posted_at))}</td>
+                </tr>
+              `).join('') + '</tbody></table></div>';
+        }
+
+        const mailTbl = document.getElementById('ja-mail-table');
+        if (mailTbl && isAdmin) {
+          const emails = d.recent_emails || [];
+          mailTbl.innerHTML = !emails.length
+            ? '<div class="empty">No emails scanned yet. Configure IMAP in <strong>Team &amp; Mail Config</strong> or run an ingest test.</div>'
+            : '<div class="table-wrap"><table class="ds-table"><thead><tr><th>Received</th><th>Sender</th><th>Subject</th><th>JD Check</th><th>Duplicate</th><th>Outcome</th><th>LinkedIn Link</th></tr></thead><tbody>' +
+              emails.map(e => `
+                <tr>
+                  <td>${esc(fmtTs(e.received_at || e.created_at))}</td>
+                  <td><strong>${esc(e.sender_name || 'Unknown')}</strong><div class="hint" style="margin:2px 0 0;">${esc(e.sender_email || '')}</div></td>
+                  <td>${esc(e.subject || '(No Subject)')}</td>
+                  <td><span class="status-pill ${e.is_jd ? 'status-ok' : 'status-neutral'}">${e.is_jd ? 'JD' : 'Non-JD'}</span><div class="hint" style="margin:2px 0 0;">${esc(e.classification_reason || '')}</div></td>
+                  <td>${e.is_duplicate ? `<span class="status-pill status-warn">Duplicate of #${e.duplicate_of_email_id || '?'}</span>` : '<span class="status-pill status-ok">Unique</span>'}</td>
+                  <td><span class="status-pill ${String(e.pipeline_status || '').startsWith('posted') ? 'status-ok' : (e.pipeline_status === 'failed' ? 'status-err' : 'status-neutral')}">${esc(e.pipeline_status)}</span>${e.error_message ? `<div class="hint" style="margin:2px 0 0;color:var(--err-text);">${esc(e.error_message)}</div>` : ''}</td>
+                  <td>${e.linkedin_post_url ? `<a class="link" href="${esc(e.linkedin_post_url)}" target="_blank" rel="noopener">Open Post</a>` : (e.post_draft_id ? `Draft #${e.post_draft_id}` : '—')}</td>
+                </tr>
+              `).join('') + '</tbody></table></div>';
+        }
+
+        const timeTbl = document.getElementById('ja-timeline-table');
+        if (timeTbl) {
+          const items = d.timeline || [];
+          timeTbl.innerHTML = !items.length
+            ? '<div class="empty">No LinkedIn dispatches recorded yet.</div>'
+            : '<div class="table-wrap"><table class="ds-table"><thead><tr><th>When</th><th>Actor / Mail Sender</th><th>Target Account</th><th>Brief / Subject</th><th>Mode</th><th>Status</th><th>Post Link</th></tr></thead><tbody>' +
+              items.map(t => `
+                <tr>
+                  <td>${esc(fmtTs(t.published_at || t.created_at))}</td>
+                  <td><strong>${esc(t.actor_name || 'System')}</strong>${t.mail_sender_email ? `<div class="hint" style="margin:2px 0 0;">${esc(t.mail_sender_email)}</div>` : ''}</td>
+                  <td><span class="status-pill ${t.is_central_mirror ? 'status-neutral' : 'status-ok'}">${t.is_central_mirror ? 'Central Mirror' : 'Personal'}: ${esc(t.target_identity_name)}</span></td>
+                  <td>${esc((t.mail_subject || t.user_prompt || '').slice(0, 90))}</td>
+                  <td>${t.used_text_fallback ? '<span class="status-pill status-warn">Text Fallback</span>' : esc(t.image_status || 'text')}</td>
+                  <td><span class="status-pill ${t.status === 'published' ? 'status-ok' : (t.status === 'failed' ? 'status-err' : 'status-neutral')}">${esc(t.status)}</span>${t.error_message ? `<div class="hint" style="margin:2px 0 0;color:var(--err-text);">${esc(t.error_message)}</div>` : ''}</td>
+                  <td>${t.linkedin_post_url ? `<a class="link" href="${esc(t.linkedin_post_url)}" target="_blank" rel="noopener">View</a>` : '—'}</td>
+                </tr>
+              `).join('') + '</tbody></table></div>';
+        }
+      } catch (e) {
+        notify('Analytics load error: ' + e.message);
+      }
+    }
+
+    async function loadTeamAndMail() {
+      try {
+        const [uRes, mRes] = await Promise.all([api('/api/users'), api('/api/mail/config')]);
+        const users = uRes.users || [];
+        const tbl = document.getElementById('tm-users-table');
+        if (tbl) {
+          tbl.innerHTML = !users.length
+            ? '<div class="empty">No users yet.</div>'
+            : '<div class="table-wrap"><table class="ds-table"><thead><tr><th>Name</th><th>Role</th><th>LinkedIn ID</th><th>Status</th><th></th></tr></thead><tbody>' +
+              users.map(u => `
+                <tr>
+                  <td><strong>${esc(u.full_name)}</strong><div class="hint" style="margin:2px 0 0;">${esc(u.email)}</div></td>
+                  <td>${esc(u.role)}</td>
+                  <td><code>${esc(u.linkedin_identity_name || 'bd-bot-1')}</code> ${u.cookie_connected ? '<span class="status-pill status-ok">Connected</span>' : '<span class="status-pill status-neutral">No Session</span>'}</td>
+                  <td><span class="status-pill ${u.is_active ? 'status-ok' : 'status-err'}">${u.is_active ? 'Active' : 'Disabled'}</span></td>
+                  <td>${u.id === 1 ? '<span class="hint" style="margin:0;">Primary Admin</span>' : `<button type="button" class="btn sec sm" onclick="toggleUserActive(${u.id}, ${!u.is_active})">${u.is_active ? 'Disable' : 'Enable'}</button>`}</td>
+                </tr>
+              `).join('') + '</tbody></table></div>';
+        }
+
+        const cfg = mRes.config || {};
+        const badge = document.getElementById('tm-mail-badge');
+        const hasPw = Boolean(cfg.imap_password_set);
+        if (badge) {
+          badge.textContent = cfg.enabled ? (hasPw ? 'Auto-Polling ON' : 'Missing Password') : 'Polling OFF';
+          badge.className = 'status-pill ' + (cfg.enabled && hasPw ? 'status-ok' : 'status-warn');
+        }
+        if (document.getElementById('tm-imap-host')) document.getElementById('tm-imap-host').value = cfg.imap_host || '';
+        if (document.getElementById('tm-imap-port')) document.getElementById('tm-imap-port').value = cfg.imap_port || 993;
+        if (document.getElementById('tm-imap-user')) document.getElementById('tm-imap-user').value = cfg.imap_user || '';
+        if (document.getElementById('tm-imap-folder')) document.getElementById('tm-imap-folder').value = cfg.imap_folder || 'INBOX';
+        if (document.getElementById('tm-mail-enabled')) document.getElementById('tm-mail-enabled').checked = Boolean(cfg.enabled);
+        if (document.getElementById('tm-mail-autopublish')) document.getElementById('tm-mail-autopublish').checked = cfg.auto_publish !== false;
+        if (document.getElementById('tm-mail-withimg')) document.getElementById('tm-mail-withimg').checked = cfg.auto_image !== false;
+      } catch (e) {
+        notify('Could not load Team & Mail settings: ' + e.message);
+      }
+    }
+
+    async function createTeamLeadUser() {
+      const full_name = document.getElementById('tm-user-name').value.trim();
+      const email = document.getElementById('tm-user-email').value.trim();
+      const password = document.getElementById('tm-user-pass').value;
+      const role = document.getElementById('tm-user-role').value || 'tl';
+      if (!full_name || !email || password.length < 6) {
+        notify('Enter full name, email, and a password of at least 6 characters.');
+        return;
+      }
+      try {
+        const res = await api('/api/users', { method: 'POST', body: JSON.stringify({ full_name, email, password, role }) });
+        document.getElementById('tm-user-name').value = '';
+        document.getElementById('tm-user-email').value = '';
+        document.getElementById('tm-user-pass').value = '';
+        notify(`Created ${res.user.role} account for ${res.user.full_name} (${res.user.linkedin_identity_name}).`);
+        await loadTeamAndMail();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function toggleUserActive(uid, isActive) {
+      try {
+        await api(`/api/users/${uid}`, { method: 'PATCH', body: JSON.stringify({ is_active: isActive }) });
+        notify(isActive ? 'Account enabled.' : 'Account disabled.');
+        await loadTeamAndMail();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function saveMailConfig() {
+      const payload = {
+        imap_host: document.getElementById('tm-imap-host').value.trim(),
+        imap_port: Number(document.getElementById('tm-imap-port').value || 993),
+        imap_user: document.getElementById('tm-imap-user').value.trim(),
+        imap_folder: document.getElementById('tm-imap-folder').value.trim() || 'INBOX',
+        enabled: document.getElementById('tm-mail-enabled').checked,
+        auto_publish: document.getElementById('tm-mail-autopublish').checked,
+        auto_image: document.getElementById('tm-mail-withimg').checked,
+        allow_text_fallback: true,
+      };
+      const pw = document.getElementById('tm-imap-pass').value;
+      if (pw) payload.imap_password = pw;
+      try {
+        await api('/api/mail/config', { method: 'PUT', body: JSON.stringify(payload) });
+        document.getElementById('tm-imap-pass').value = '';
+        notify('Saved JD IMAP mailbox configuration.');
+        await loadTeamAndMail();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function testMailConnection() {
+      const msg = document.getElementById('tm-mail-msg');
+      if (msg) msg.textContent = 'Testing IMAP connection...';
+      try {
+        const res = await api('/api/mail/test-connection', { method: 'POST' });
+        if (msg) msg.textContent = res.ok ? `${res.detail || 'Connected'} (total: ${res.total || 0}, unseen: ${res.unseen || 0})` : `Failed: ${res.detail || 'Error'}`;
+        notify(res.ok ? 'IMAP connection OK!' : ('IMAP failed: ' + (res.detail || 'check credentials')));
+      } catch (e) {
+        if (msg) msg.textContent = 'Error: ' + e.message;
+        notify('Error: ' + e.message);
+      }
+    }
+
+    async function pollMailNow() {
+      try {
+        const res = await api('/api/mail/poll-now', { method: 'POST' });
+        notify(res.status === 'queued' ? `Mail poll queued (task ${res.task_id})` : `Mail poll done: ${JSON.stringify(res)}`);
+        if (activeTab === 'job-analytics') loadJobAnalytics();
+      } catch (e) { notify('Poll error: ' + e.message); }
+    }
+
+    async function runIngestMailTest() {
+      const msg = document.getElementById('tm-test-result');
+      const payload = {
+        sender_name: document.getElementById('tm-test-sname').value.trim(),
+        sender_email: document.getElementById('tm-test-semail').value.trim(),
+        subject: document.getElementById('tm-test-subject').value.trim(),
+        body: document.getElementById('tm-test-body').value.trim(),
+      };
+      if (!payload.sender_email || !payload.subject || payload.body.length < 10) {
+        notify('Enter sender email, subject, and at least 10 characters of JD email body.');
+        return;
+      }
+      if (msg) msg.textContent = 'Analyzing & checking 30-day deduplication...';
+      try {
+        const res = await api('/api/mail/ingest-test', { method: 'POST', body: JSON.stringify(payload) });
+        if (msg) {
+          msg.textContent = `Status: ${res.status}${res.draft_id ? ' (Draft #' + res.draft_id + ')' : ''}${res.duplicate_of_email_id ? ' (Duplicate of Email #' + res.duplicate_of_email_id + ')' : ''} ${res.reason || ''}`;
+        }
+        notify(`Email ingest result: ${res.status}`);
+        await refreshState();
+      } catch (e) {
+        if (msg) msg.textContent = 'Error: ' + e.message;
+        notify('Error: ' + e.message);
+      }
+    }
+
     syncThemeToggleLabel();
-    refreshState();
-    refreshWaBot();
-    refreshChatGPTStatus();
+    refreshState().then(() => {
+      if (state && state.user && state.user.role === 'admin') {
+        refreshWaBot();
+        refreshChatGPTStatus();
+      }
+    });
     setInterval(refreshState, 8000);
     setInterval(() => {
-      if (activeTab === 'setup') { refreshWaBot(); refreshChatGPTStatus(); }
+      if (activeTab === 'setup' && (!state || !state.user || state.user.role === 'admin')) {
+        refreshWaBot(); refreshChatGPTStatus();
+      }
       if (activeTab === 'free-lab' && freeLabState && freeLabState.job && (freeLabState.job.status === 'queued' || freeLabState.job.status === 'running')) {
         loadFreeLabState();
       }

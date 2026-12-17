@@ -404,3 +404,47 @@ class HRCatalogueUpdateRequest(BaseModel):
     negative_filters: Optional[dict[str, list[str]]] = None
 
 
+class UserCreateRequest(BaseModel):
+    """Create a Team Lead (TL) or Admin user account."""
+
+    email: str = Field(..., min_length=3, max_length=200)
+    full_name: str = Field(..., min_length=1, max_length=120)
+    password: str = Field(..., min_length=4, max_length=200)
+    role: Literal["admin", "tl"] = "tl"
+
+
+class UserUpdateRequest(BaseModel):
+    """Update TL display name, password reset, or active status."""
+
+    full_name: Optional[str] = None
+    password: Optional[str] = None
+    is_active: Optional[bool] = None
+
+
+class MailConfigUpdateRequest(BaseModel):
+    """Configure dedicated IMAP inbox polling and auto-publish policy for JD emails."""
+
+    enabled: Optional[bool] = None
+    imap_host: Optional[str] = None
+    imap_port: Optional[int] = Field(default=None, ge=1, le=65535)
+    imap_user: Optional[str] = None
+    imap_password: Optional[str] = None
+    imap_folder: Optional[str] = None
+    use_ssl: Optional[bool] = None
+    auto_publish: Optional[bool] = None
+    auto_image: Optional[bool] = None
+    allow_text_fallback: Optional[bool] = None
+    poll_interval_sec: Optional[int] = Field(default=None, ge=30, le=3600)
+
+
+class MailIngestTestRequest(BaseModel):
+    """Submit a sample JD or non-JD email payload through the real ingestion & dedupe pipeline."""
+
+    sender_name: str = ""
+    sender_email: str = Field(..., min_length=3, max_length=200)
+    subject: str = Field(..., min_length=1, max_length=300)
+    body: str = Field(..., min_length=10, max_length=20000)
+    message_id: Optional[str] = None
+
+
+

@@ -394,6 +394,11 @@ async def plan_and_humanize_post(
     target_chars: int = 950,
     source_channel: str = "web",
     with_image: Optional[bool] = None,
+    created_by_user_id: Optional[int] = None,
+    jd_email_id: Optional[int] = None,
+    auto_publish: bool = False,
+    allow_text_fallback: bool = True,
+    target_identities: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Generate hooks + HR post plan, scrub with Humanizer V3, QA-check, and optionally queue poster image."""
     use_image = is_feature_enabled("ENABLE_POST_IMAGES", False) if with_image is None else bool(with_image)
@@ -459,10 +464,12 @@ async def plan_and_humanize_post(
             text(
                 "INSERT INTO post_drafts "
                 "(source_channel, user_prompt, pillar, goal, chosen_formula, hooks_json, chosen_hook, "
-                "ai_draft, draft_text, judge_json, status, with_image, image_status) "
+                "ai_draft, draft_text, judge_json, status, with_image, image_status, "
+                "created_by_user_id, jd_email_id, auto_publish, allow_text_fallback, target_identities_json) "
                 "VALUES (:source_channel, :user_prompt, :pillar, :goal, :chosen_formula, "
                 "CAST(:hooks_json AS jsonb), :chosen_hook, :ai_draft, :draft_text, "
-                "CAST(:judge_json AS jsonb), :status, :with_image, :image_status) "
+                "CAST(:judge_json AS jsonb), :status, :with_image, :image_status, "
+                ":created_by_user_id, :jd_email_id, :auto_publish, :allow_text_fallback, CAST(:targets_json AS jsonb)) "
                 "RETURNING *"
             ),
             {
@@ -479,6 +486,11 @@ async def plan_and_humanize_post(
                 "status": initial_status,
                 "with_image": use_image,
                 "image_status": initial_image_status,
+                "created_by_user_id": created_by_user_id,
+                "jd_email_id": jd_email_id,
+                "auto_publish": bool(auto_publish),
+                "allow_text_fallback": bool(allow_text_fallback),
+                "targets_json": json.dumps(target_identities or []),
             },
         )
         row = dict(res.mappings().first() or {})
@@ -486,14 +498,24 @@ async def plan_and_humanize_post(
     if use_image and row.get("id"):
         draft_id = int(row["id"])
         if not is_image_provider_enabled():
-            async with get_async_session() as session:
-                await session.execute(
-                    text(
-                        "UPDATE post_drafts SET image_status = 'failed', status = 'awaiting_approval', "
-                        "error = :err, updated_at = NOW() WHERE id = :id"
-                    ),
-                    {"id": draft_id, "err": "Image provider is disabled (ENABLE_IMAGE_PROVIDER=false)."},
-                )
+            if allow_text_fallback:
+                async with get_async_session() as session:
+                    await session.execute(
+                        text(
+                            "UPDATE post_drafts SET with_image = FALSE, image_status = 'fallback_text', "
+                            "status = 'awaiting_approval', error = :err, updated_at = NOW() WHERE id = :id"
+                        ),
+                        {"id": draft_id, "err": "Image provider paused — proceeding as text-only fallback."},
+                    )
+            else:
+                async with get_async_session() as session:
+                    await session.execute(
+                        text(
+                            "UPDATE post_drafts SET image_status = 'failed', status = 'awaiting_approval', "
+                            "error = :err, updated_at = NOW() WHERE id = :id"
+                        ),
+                        {"id": draft_id, "err": "Image provider is disabled (ENABLE_IMAGE_PROVIDER=false)."},
+                    )
             refreshed = await get_post_draft(draft_id)
             return refreshed or _serialize_post_row(row)
 
@@ -701,16 +723,61 @@ async def get_post_draft(draft_id: int) -> Optional[dict[str, Any]]:
     async with get_async_session() as session:
         res = await session.execute(text("SELECT * FROM post_drafts WHERE id = :id"), {"id": draft_id})
         row = res.mappings().first()
-        return _serialize_post_row(dict(row)) if row else None
+        if not row:
+            return None
+        draft = _serialize_post_row(dict(row))
+        pubs = (
+            await session.execute(
+                text(
+                    "SELECT id, draft_id, target_identity, owner_user_id, is_central_mirror, "
+                    "used_text_fallback, status, published_url, error, queued_at, published_at, updated_at "
+                    "FROM post_publications WHERE draft_id = :did ORDER BY is_central_mirror ASC, id ASC"
+                ),
+                {"did": draft_id},
+            )
+        ).mappings().all()
+        draft["publications"] = [_serialize_pub_row(dict(p)) for p in pubs]
+        return draft
 
 
-async def list_post_drafts(limit: int = 30) -> list[dict[str, Any]]:
+async def list_post_drafts(limit: int = 30, user_id: Optional[int] = None) -> list[dict[str, Any]]:
+    where_sql = "WHERE pd.created_by_user_id = :uid" if user_id is not None else ""
+    params: dict[str, Any] = {"limit": limit}
+    if user_id is not None:
+        params["uid"] = user_id
+
     async with get_async_session() as session:
         res = await session.execute(
-            text("SELECT * FROM post_drafts ORDER BY id DESC LIMIT :limit"),
-            {"limit": limit},
+            text(
+                "SELECT pd.*, u.full_name AS author_name, u.email AS author_email, "
+                "je.sender_name AS jd_sender_name, je.sender_email AS jd_sender_email, "
+                "je.pipeline_status AS jd_pipeline_status "
+                "FROM post_drafts pd "
+                "LEFT JOIN users u ON u.id = pd.created_by_user_id "
+                "LEFT JOIN jd_emails je ON je.id = pd.jd_email_id "
+                f"{where_sql} ORDER BY pd.id DESC LIMIT :limit"
+            ),
+            params,
         )
-        return [_serialize_post_row(dict(r)) for r in res.mappings().all()]
+        drafts = [_serialize_post_row(dict(r)) for r in res.mappings().all()]
+        if drafts:
+            ids = [int(d["id"]) for d in drafts]
+            pub_rows = (
+                await session.execute(
+                    text(
+                        "SELECT id, draft_id, target_identity, owner_user_id, is_central_mirror, "
+                        "used_text_fallback, status, published_url, error, queued_at, published_at, updated_at "
+                        "FROM post_publications WHERE draft_id = ANY(:ids) ORDER BY is_central_mirror ASC, id ASC"
+                    ),
+                    {"ids": ids},
+                )
+            ).mappings().all()
+            by_draft: dict[int, list[dict[str, Any]]] = {}
+            for p in pub_rows:
+                by_draft.setdefault(int(p["draft_id"]), []).append(_serialize_pub_row(dict(p)))
+            for d in drafts:
+                d["publications"] = by_draft.get(int(d["id"]), [])
+        return drafts
 
 
 def get_memory_snapshot() -> dict[str, Any]:
@@ -746,12 +813,154 @@ def decide_rubric_proposal(proposal_id: str, approve: bool) -> dict[str, Any]:
     return get_memory_snapshot()
 
 
+def _serialize_pub_row(row: dict[str, Any]) -> dict[str, Any]:
+    for k in ("queued_at", "published_at", "updated_at"):
+        if row.get(k) is not None and hasattr(row[k], "isoformat"):
+            row[k] = row[k].isoformat()
+    return row
+
+
 def _serialize_post_row(row: dict[str, Any]) -> dict[str, Any]:
     for k in ("approved_at", "published_at", "created_at", "updated_at"):
         if row.get(k) is not None and hasattr(row[k], "isoformat"):
             row[k] = row[k].isoformat()
     row["has_image"] = bool(row.get("image_path"))
     return row
+
+
+def resolve_target_identities_sync(
+    draft: dict[str, Any],
+    explicit_targets: Optional[list[str]] = None,
+) -> list[str]:
+    """Resolve isolated TL personal + central LinkedIn identities without extra generation."""
+    from app.models import get_active_identity_name
+
+    central = get_active_identity_name()
+    ordered: list[str] = []
+
+    raw_targets = explicit_targets
+    if not raw_targets:
+        tjson = draft.get("target_identities_json")
+        if isinstance(tjson, str):
+            try:
+                tjson = json.loads(tjson)
+            except Exception:
+                tjson = []
+        if isinstance(tjson, list) and tjson:
+            raw_targets = [str(x).strip() for x in tjson if str(x).strip()]
+
+    if raw_targets:
+        for t in raw_targets:
+            if t and t not in ordered:
+                ordered.append(t)
+        return ordered
+
+    owner_id = draft.get("created_by_user_id")
+    if owner_id:
+        with get_sync_session() as session:
+            u = session.execute(
+                text("SELECT role, linkedin_identity_name FROM users WHERE id = :id"),
+                {"id": int(owner_id)},
+            ).mappings().first()
+            if u and u.get("role") == "tl":
+                tl_ident = str(u.get("linkedin_identity_name") or "").strip()
+                if tl_ident and tl_ident != "pending" and tl_ident not in ordered:
+                    ordered.append(tl_ident)
+
+    if central and central not in ordered:
+        ordered.append(central)
+    return ordered
+
+
+def dispatch_draft_publications_sync(
+    draft_id: int,
+    explicit_targets: Optional[list[str]] = None,
+    enqueue: bool = True,
+) -> list[dict[str, Any]]:
+    """Create post_publications fan-out rows for one canonical draft and enqueue publish tasks."""
+    from app.models import get_active_identity_name
+    from app.tasks.publisher import publish_linkedin_post
+
+    with get_sync_session() as session:
+        draft_row = session.execute(
+            text("SELECT * FROM post_drafts WHERE id = :id"),
+            {"id": draft_id},
+        ).mappings().first()
+        if not draft_row:
+            return []
+        draft = dict(draft_row)
+
+    central = get_active_identity_name()
+    targets = resolve_target_identities_sync(draft, explicit_targets=explicit_targets)
+    owner_id = draft.get("created_by_user_id")
+    dispatched: list[dict[str, Any]] = []
+
+    with get_sync_session() as session:
+        for idx, ident in enumerate(targets):
+            is_mirror = (ident == central and len(targets) > 1 and targets[0] != central)
+            existing = session.execute(
+                text(
+                    "SELECT id, status FROM post_publications "
+                    "WHERE draft_id = :did AND target_identity = :ident"
+                ),
+                {"did": draft_id, "ident": ident},
+            ).mappings().first()
+            if existing and existing.get("status") in {"queued", "publishing", "published"}:
+                dispatched.append(dict(existing))
+                continue
+
+            if existing:
+                pub_row = session.execute(
+                    text(
+                        "UPDATE post_publications SET status = 'queued', error = NULL, "
+                        "queued_at = NOW(), updated_at = NOW() WHERE id = :id RETURNING *"
+                    ),
+                    {"id": int(existing["id"])},
+                ).mappings().first()
+            else:
+                pub_row = session.execute(
+                    text(
+                        "INSERT INTO post_publications "
+                        "(draft_id, target_identity, owner_user_id, is_central_mirror, status) "
+                        "VALUES (:did, :ident, :uid, :mirror, 'queued') RETURNING *"
+                    ),
+                    {
+                        "did": draft_id,
+                        "ident": ident,
+                        "uid": owner_id,
+                        "mirror": is_mirror,
+                    },
+                ).mappings().first()
+
+            pub_dict = dict(pub_row or {})
+            pub_id = int(pub_dict["id"])
+            countdown = 45 * idx if idx > 0 else 0
+            if enqueue:
+                publish_linkedin_post.apply_async(args=[draft_id, ident, pub_id], countdown=countdown)
+            dispatched.append(pub_dict)
+
+    return dispatched
+
+
+async def approve_and_dispatch_post(
+    draft_id: int,
+    approved_text: Optional[str] = None,
+    actor_user_id: Optional[int] = None,
+    target_identities: Optional[list[str]] = None,
+    publish_now: bool = True,
+) -> dict[str, Any]:
+    """Approve canonical draft once and enqueue personal + central mirror publications."""
+    updated = await approve_post_draft(draft_id, approved_text=approved_text)
+    if target_identities is not None:
+        async with get_async_session() as session:
+            await session.execute(
+                text("UPDATE post_drafts SET target_identities_json = CAST(:t AS jsonb) WHERE id = :id"),
+                {"id": draft_id, "t": json.dumps(target_identities)},
+            )
+    if publish_now:
+        dispatch_draft_publications_sync(draft_id, explicit_targets=target_identities)
+    refreshed = await get_post_draft(draft_id)
+    return refreshed or updated
 
 
 async def get_image_jobs_summary() -> dict[str, Any]:

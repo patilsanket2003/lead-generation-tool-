@@ -281,7 +281,10 @@ def _sync_clients_csv(rows: list[dict[str, Any]]) -> None:
 @app.get("/", response_class=HTMLResponse)
 async def dashboard() -> HTMLResponse:
     """Serve the self-contained BD Agent Command Center UI."""
-    return HTMLResponse(content=DASHBOARD_HTML)
+    return HTMLResponse(
+        content=DASHBOARD_HTML,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+    )
 
 
 @app.get("/static/zodiac-logo.webp")

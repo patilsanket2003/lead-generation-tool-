@@ -2221,13 +2221,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       --text: #0f172a;
       --text-secondary: #1e293b;
       --muted: #475569;
-      --primary: #2563eb;
-      --primary-hover: #1d4ed8;
-      --primary-soft: #eff6ff;
-      --pill-query-color: #1e40af;
-      --pill-query-border: #bfdbfe;
-      --pill-query-btn-bg: rgba(37, 99, 235, 0.10);
-      --pill-query-btn-hover: rgba(37, 99, 235, 0.22);
+      --primary: #4d7c0f;
+      --primary-hover: #3f6212;
+      --primary-soft: rgba(132, 204, 22, 0.14);
+      --accent: #c8f952;
+      --accent-text: #4d7c0f;
+      --accent2: #7c3aed;
+      --accent-ink: #162409;
+      --pill-query-color: #3f6212;
+      --pill-query-border: rgba(101, 163, 13, 0.35);
+      --pill-query-btn-bg: rgba(101, 163, 13, 0.12);
+      --pill-query-btn-hover: rgba(101, 163, 13, 0.24);
       --ok-bg: #ecfdf5;
       --ok-text: #047857;
       --ok-border: #a7f3d0;
@@ -2282,13 +2286,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       --text: #f4f4f5;
       --text-secondary: #e4e4e7;
       --muted: #a1a1aa;
-      --primary: #3b82f6;
-      --primary-hover: #2563eb;
-      --primary-soft: rgba(59, 130, 246, 0.14);
-      --pill-query-color: #93c5fd;
-      --pill-query-border: rgba(59, 130, 246, 0.35);
-      --pill-query-btn-bg: rgba(59, 130, 246, 0.22);
-      --pill-query-btn-hover: rgba(59, 130, 246, 0.38);
+      --primary: #c8f952;
+      --primary-hover: #d7fb7a;
+      --primary-soft: rgba(200, 249, 82, 0.12);
+      --accent: #c8f952;
+      --accent-text: #c8f952;
+      --accent2: #c09cf5;
+      --accent-ink: #162409;
+      --pill-query-color: #d7fb7a;
+      --pill-query-border: rgba(200, 249, 82, 0.30);
+      --pill-query-btn-bg: rgba(200, 249, 82, 0.16);
+      --pill-query-btn-hover: rgba(200, 249, 82, 0.28);
       --ok-bg: rgba(16, 185, 129, 0.14);
       --ok-text: #34d399;
       --ok-border: rgba(16, 185, 129, 0.32);
@@ -2439,14 +2447,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
     .nav-label { display: inline-flex; align-items: center; gap: 9px; }
     .nav-ico { width: 15px; height: 15px; opacity: 0.78; flex-shrink: 0; }
-    .nav button.active .nav-ico { opacity: 1; color: var(--primary); }
+    .nav button.active .nav-ico { opacity: 1; color: var(--accent-text); }
     .mobile-only { display: none !important; }
     .nav-count {
       font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
       background: var(--border); color: var(--text-secondary);
       font-variant-numeric: tabular-nums;
     }
-    .nav button.active .nav-count { background: var(--primary-soft); color: var(--primary); }
+    .nav button.active .nav-count { background: var(--primary-soft); color: var(--accent-text); }
     .theme-toggle {
       background: var(--btn-sec-bg); color: var(--text);
       border: 1px solid var(--border-strong); border-radius: 999px;
@@ -2470,8 +2478,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .section-title { margin: 0; font-size: 18px; font-weight: 700; }
     .section-sub { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
     .card {
-      background: var(--card); border: 1px solid var(--glass-border); border-radius: 12px;
-      padding: 18px 20px; margin-bottom: 16px; box-shadow: var(--glass-shadow);
+      background: var(--card); border: 1px solid var(--glass-border); border-radius: 22px;
+      padding: 20px 22px; margin-bottom: 16px; box-shadow: var(--glass-shadow);
     }
     .card-header {
       display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between;
@@ -2485,30 +2493,121 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
     .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .btn {
-      background: var(--primary); color: #fff; border: 1px solid transparent; border-radius: 8px;
-      padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+      background: var(--text); color: var(--bg); border: 1px solid transparent; border-radius: 999px;
+      padding: 8px 16px; font-size: 13px; font-weight: 600; cursor: pointer;
       text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
-      transition: background 0.12s ease, border-color 0.12s ease;
+      transition: opacity 0.14s ease, background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
     }
-    .btn:hover { background: var(--primary-hover); }
+    .btn:hover { opacity: 0.9; }
+    .btn:active { transform: scale(0.98); }
+    .btn.lime { background: var(--accent); color: var(--accent-ink); }
     .btn.sec {
       background: var(--btn-sec-bg); color: var(--text);
       border: 1px solid var(--border-strong);
     }
-    .btn.sec:hover { background: var(--btn-sec-hover); }
-    .btn.sm { padding: 6px 11px; font-size: 12px; border-radius: 7px; }
-    .btn.warn { background: #d97706; }
-    .btn.warn:hover { background: #b45309; }
+    .btn.sec:hover { background: var(--btn-sec-hover); opacity: 1; }
+    .btn.sm { padding: 6px 12px; font-size: 12px; border-radius: 999px; }
+    .btn.warn { background: #d97706; color: #fff; }
+    .btn.warn:hover { background: #b45309; opacity: 1; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    /* Bento grid (inspired by web3-bento) */
+    .bento-grid {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px; margin-bottom: 16px;
+    }
+    .bento-tile {
+      position: relative; display: flex; flex-direction: column; min-width: 0; overflow: hidden;
+      background: var(--card); border: 1px solid var(--border); border-radius: 24px;
+      padding: 20px; color: var(--text); box-shadow: var(--glass-shadow);
+    }
+    .bento-span-2 { grid-column: span 2; }
+    .bento-tile-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px;
+    }
+    .bento-tile-title { margin: 0; font-size: 12.5px; font-weight: 600; color: var(--muted); }
+    .bento-hero-top {
+      display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 16px;
+    }
+    .bento-hero-top > div:first-child { flex: 1 1 180px; min-width: 0; }
+    .bento-greeting {
+      margin: 0; font-size: clamp(24px, 3vw, 32px); font-weight: 700; line-height: 1.1;
+    }
+    .bento-greeting span { color: var(--accent-text); }
+    .bento-kpi-right { text-align: right; margin-left: auto; flex-shrink: 0; }
+    .bento-kpi-num {
+      margin: 2px 0 0; font-size: clamp(32px, 3.6vw, 40px); font-weight: 700; line-height: 1;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .bento-kpi-sub { margin: 6px 0 0; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .bento-bars-wrap { margin-top: 22px; display: flex; flex: 1; flex-direction: column; justify-content: flex-end; }
+    .bento-bars {
+      display: flex; align-items: flex-end; gap: 4px; height: 68px; min-height: 68px;
+    }
+    .bento-bar {
+      flex: 1; min-width: 4px; border: 0; padding: 0; border-radius: 5px; cursor: pointer;
+      transition: height 500ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
+    }
+    .bento-bar:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+    .bento-bars-foot {
+      margin-top: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11px; color: var(--muted);
+    }
+    .bento-alloc-bar { display: flex; gap: 4px; height: 34px; margin-top: 12px; }
+    .bento-alloc-seg { border-radius: 8px; transition: flex-basis 600ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease; }
+    .bento-alloc-legend {
+      margin: 14px 0 0; padding: 0; list-style: none;
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px 12px; font-size: 12px;
+    }
+    .bento-alloc-legend li { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+    .bento-dot-lbl { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .bento-dot { width: 8px; height: 8px; border-radius: 999px; flex-shrink: 0; }
+    .bento-highlight {
+      background: var(--accent); color: var(--accent-ink); border-color: transparent;
+    }
+    .bento-highlight .bento-tile-title { color: rgba(22, 36, 9, 0.78); }
+    .bento-hl-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px;
+      background: rgba(22, 36, 9, 0.12); color: var(--accent-ink); font-size: 11px; font-weight: 600;
+    }
+    .bento-hl-num {
+      margin: 4px 0 0; font-size: 44px; font-weight: 700; line-height: 1;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .bento-hl-subcard {
+      margin-top: 14px; border-radius: 15px; padding: 11px 12px;
+      background: rgba(22, 36, 9, 0.10);
+    }
+    .bento-hl-track {
+      margin-top: 7px; height: 6px; border-radius: 999px; overflow: hidden;
+      background: rgba(22, 36, 9, 0.16);
+    }
+    .bento-hl-fill {
+      height: 100%; border-radius: 999px; background: var(--accent-ink);
+      transition: width 600ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .bento-hl-dl { margin: 12px 0 0; display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+    .bento-hl-dl div { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .bento-hl-dl dt { color: rgba(22, 36, 9, 0.72); }
+    .bento-hl-dl dd { margin: 0; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .bento-hl-cta {
+      margin-top: 14px; width: 100%; border: 0; border-radius: 14px; padding: 11px 14px;
+      background: var(--accent-ink); color: var(--accent); font-size: 13px; font-weight: 700;
+      cursor: pointer; transition: transform 0.12s ease, opacity 0.12s ease;
+    }
+    .bento-hl-cta:hover { opacity: 0.92; }
+    .bento-hl-cta:active { transform: scale(0.98); }
     .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
     .stat {
-      background: var(--card); border: 1px solid var(--glass-border); border-radius: 12px;
-      padding: 14px 16px; box-shadow: var(--glass-shadow);
+      background: var(--card); border: 1px solid var(--glass-border); border-radius: 18px;
+      padding: 15px 16px; box-shadow: var(--glass-shadow);
       border-top: 2px solid var(--border-strong);
       font-variant-numeric: tabular-nums;
     }
-    .stat.accent-blue, .stat.accent-ok { border-top-color: var(--primary); }
+    .stat.accent-blue, .stat.accent-ok { border-top-color: var(--accent-text); }
     .stat.accent-warn { border-top-color: var(--border-strong); }
-    .stat-num { font-size: 26px; font-weight: 750; line-height: 1.15; }
+    .stat-num { font-size: 26px; font-weight: 750; line-height: 1.15; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
     .stat-lbl { font-size: 12px; font-weight: 600; color: var(--muted); margin-top: 3px; }
     .query-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
     .query-pill {
@@ -2525,16 +2624,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .query-pill button:hover { background: var(--pill-query-btn-hover); }
     .query-add-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .query-add-row input { flex: 1; min-width: 240px; }
-    .filters { display: flex; flex-wrap: wrap; gap: 6px; }
-    .chip {
-      background: var(--chip-bg); border: 1px solid var(--glass-border); color: var(--muted);
-      padding: 6px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 600; cursor: pointer;
-      transition: all 0.12s ease;
+    .filters {
+      display: inline-flex; flex-wrap: wrap; gap: 3px;
+      border: 1px solid var(--border); background: var(--soft); padding: 3px; border-radius: 999px;
     }
-    .chip:hover { border-color: var(--border-strong); color: var(--text); background: var(--chip-hover); }
-    .chip.active { background: var(--chip-active-bg); color: var(--chip-active-color); border-color: var(--chip-active-bg); }
+    .chip {
+      background: transparent; border: 0; color: var(--muted);
+      padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+    .chip:hover { color: var(--text); }
+    .chip.active { background: var(--chip-active-bg); color: var(--chip-active-color); }
     .lead {
-      background: var(--card); border: 1px solid var(--glass-border); border-radius: 12px;
+      background: var(--card); border: 1px solid var(--glass-border); border-radius: 22px;
       padding: 18px 20px; margin-bottom: 12px; box-shadow: var(--glass-shadow);
     }
     .lead-head {
@@ -2646,16 +2748,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       .nav::-webkit-scrollbar { display: none; }
       .nav button { width: auto; white-space: nowrap; flex-shrink: 0; padding: 6px 11px; font-size: 12.5px; }
       .shell { padding: 16px 14px 44px; }
+      .bento-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .bento-span-2 { grid-column: span 2; }
       .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
     }
     @media (max-width: 640px) {
+      .bento-grid { grid-template-columns: 1fr; }
+      .bento-span-2 { grid-column: span 1; }
+      .bento-kpi-right { text-align: left; }
       .section-head { flex-direction: column; align-items: stretch; }
       .section-head > .row { width: 100%; }
       .stat { padding: 12px 13px; }
       .stat-num { font-size: 22px; }
-      .card { padding: 14px 14px; border-radius: 12px; }
+      .card, .bento-tile, .lead { padding: 16px; border-radius: 20px; }
       .toolbar { flex-direction: column; align-items: stretch; }
-      .filters { overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; }
+      .filters { overflow-x: auto; flex-wrap: nowrap; border-radius: 14px; }
       .chip { white-space: nowrap; flex-shrink: 0; }
       .sheet-wrap { max-height: 58vh; }
       .toast { left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); max-width: none; }
@@ -2742,37 +2849,84 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="shell">
     <!-- TAB 1: LEADS -->
     <section id="tab-leads">
-      <div class="section-head">
-        <div>
-          <h2 class="section-title">HR Buyer Leads</h2>
-          <p class="section-sub">Qualified organizations seeking external recruitment, staffing, payroll, compliance, or training partners &mdash; scored 0&ndash;100.</p>
+      <div class="bento-grid">
+        <!-- Hero Bento Tile (2 cols) -->
+        <div class="bento-tile bento-span-2">
+          <div class="bento-hero-top">
+            <div style="min-width:0;">
+              <p class="bento-greeting">gm, <span id="bento-account">Zodiac HR</span></p>
+              <p class="section-sub" style="margin-top:6px;">External HR buying-intent intelligence &amp; outreach at a glance.</p>
+            </div>
+            <div class="bento-kpi-right">
+              <p class="bento-tile-title" style="margin:0;">Qualified Buyers (HOT + WARM)</p>
+              <p id="st-ready" class="bento-kpi-num">0</p>
+              <p class="bento-kpi-sub mono">
+                <span id="st-hot" style="color:var(--accent-text); font-weight:700;">0 / 0</span>
+                <span> HOT/WARM &middot; </span>
+                <span id="st-total">0</span> scanned
+              </p>
+            </div>
+          </div>
+
+          <div class="bento-bars-wrap">
+            <div id="bento-bars" class="bento-bars" role="group" aria-label="14-day discovery activity"></div>
+            <div class="bento-bars-foot mono">
+              <span id="bento-bars-start">14d ago</span>
+              <span id="bento-bar-readout" style="color:var(--text); font-weight:600;" aria-live="polite">Daily Buyer Signal</span>
+              <span>Today</span>
+            </div>
+          </div>
         </div>
-        <div class="row">
-          <button class="btn" onclick="findNewLeads()">Find New Leads Now</button>
-          <button id="btn-safe-mode" class="btn sec" onclick="toggleSafeMode()">Sending: OFF (Safe Mode)</button>
+
+        <!-- HR Service Mix Tile (1 col) -->
+        <div class="bento-tile">
+          <div class="bento-tile-head">
+            <h3 class="bento-tile-title">HR Service Mix</h3>
+            <button type="button" class="btn sec sm" style="padding:3px 9px; font-size:11px;" onclick="document.getElementById('ld-breakdown-box').classList.toggle('hidden')">Details</button>
+          </div>
+          <p id="bento-alloc-total" class="mono" style="margin:0; font-size:24px; font-weight:700;">0 leads</p>
+          <p class="hint" style="margin:2px 0 0; font-size:11.5px;">Category distribution</p>
+          <div id="bento-alloc-bar" class="bento-alloc-bar"></div>
+          <ul id="bento-alloc-legend" class="bento-alloc-legend"></ul>
+        </div>
+
+        <!-- Solid Lime Highlight Action Tile (1 col) -->
+        <div class="bento-tile bento-highlight">
+          <div class="bento-tile-head" style="margin-bottom:10px;">
+            <h3 class="bento-tile-title">AI Lead Agent</h3>
+            <span class="bento-hl-pill">
+              <span style="width:6px; height:6px; border-radius:999px; background:currentColor;"></span>
+              <span id="bento-agent-mode">Ready</span>
+            </span>
+          </div>
+          <p id="bento-signal-rate" class="bento-hl-num">0%</p>
+          <p id="bento-avg-score" style="margin:4px 0 0; font-size:12px; font-weight:600; opacity:0.75;">Qualification signal rate</p>
+
+          <div class="bento-hl-subcard">
+            <div style="display:flex; justify-content:space-between; font-size:11.5px; font-weight:700;">
+              <span style="opacity:0.75;">Action quota</span>
+              <span id="bento-quota-text" class="mono">0 / 20</span>
+            </div>
+            <div class="bento-hl-track">
+              <div id="bento-quota-bar" class="bento-hl-fill" style="width:0%;"></div>
+            </div>
+          </div>
+
+          <dl class="bento-hl-dl">
+            <div><dt>Needs Review (50&ndash;74)</dt><dd id="st-review">0</dd></div>
+            <div><dt>Rejected / Dupes</dt><dd id="st-rejected">0 / 0</dd></div>
+            <div><dt>Replies Sent</dt><dd id="st-sent">0</dd></div>
+            <div><dt>Post Studio Queue</dt><dd id="bento-post-queue">0</dd></div>
+          </dl>
+
+          <div style="margin-top:auto; padding-top:14px; display:flex; flex-direction:column; gap:7px;">
+            <button type="button" class="bento-hl-cta" style="margin-top:0;" onclick="findNewLeads()">Find New Leads Now</button>
+            <button id="btn-safe-mode" type="button" class="btn sm" style="width:100%; justify-content:center; background:rgba(22,36,9,0.12); color:var(--accent-ink); border:1px solid rgba(22,36,9,0.18);" onclick="toggleSafeMode()">Sending: OFF (Safe Mode)</button>
+          </div>
         </div>
       </div>
 
-      <div class="stats">
-        <div class="stat accent-ok"><div id="st-ready" class="stat-num">0</div><div class="stat-lbl">Qualified Buyers (HOT+WARM)</div></div>
-        <div class="stat accent-blue"><div id="st-hot" class="stat-num">0</div><div class="stat-lbl">HOT (90+) / WARM (75&ndash;89)</div></div>
-        <div class="stat"><div id="st-total" class="stat-num">0</div><div class="stat-lbl">Total Posts Discovered</div></div>
-        <div class="stat accent-warn"><div id="st-sent" class="stat-num">0</div><div class="stat-lbl">Replies Sent</div></div>
-      </div>
-
-      <div class="row" style="justify-content:space-between; margin-bottom:14px; font-size:12px; color:var(--muted);">
-        <div>
-          <strong>Pipeline Funnel:</strong>
-          Needs Review (50&ndash;74): <strong id="st-review" style="color:var(--warn-text);">0</strong> &middot;
-          Rejected / Duplicates Filtered: <strong id="st-rejected" style="color:var(--text);">0 / 0</strong>
-        </div>
-        <div class="row">
-          <button type="button" class="btn sec sm" onclick="document.getElementById('ld-query-card').classList.toggle('hidden')">Search Queries &#9662;</button>
-          <button type="button" class="btn sec sm" onclick="document.getElementById('ld-breakdown-box').classList.toggle('hidden')">Analytics &#9662;</button>
-        </div>
-      </div>
-
-      <div id="ld-breakdown-box" class="card hidden" style="padding: 12px 16px;">
+      <div id="ld-breakdown-box" class="card hidden" style="padding: 14px 18px;">
         <div id="ld-breakdown-content" class="hint" style="margin:0;"></div>
       </div>
 
@@ -2806,7 +2960,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="toolbar" style="margin-bottom: 10px; gap: 10px;">
-        <div class="filters">
+        <div class="filters" role="radiogroup" aria-label="Lead view filter">
           <button id="f-ready" class="chip active" onclick="setFilter('ready')">HOT &amp; WARM Leads</button>
           <button id="f-review" class="chip" onclick="setFilter('review')">Review Queue (50&ndash;74)</button>
           <button id="f-sent" class="chip" onclick="setFilter('sent')">Sent</button>
@@ -2814,7 +2968,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <button id="f-all" class="chip" onclick="setFilter('all')">All Discovered</button>
         </div>
         <div class="row">
-          <button type="button" class="btn sec sm" onclick="document.getElementById('ld-breakdown-box').classList.toggle('hidden')">Analytics Breakdown</button>
+          <button type="button" class="btn sec sm" onclick="document.getElementById('ld-query-card').classList.toggle('hidden')">Search Queries</button>
+          <button type="button" class="btn sec sm" onclick="document.getElementById('ld-breakdown-box').classList.toggle('hidden')">Analytics</button>
           <button type="button" class="btn sec sm" onclick="downloadExport('csv', 'leads')">CSV</button>
           <button type="button" class="btn sec sm" onclick="downloadExport('xlsx', 'leads')">Excel</button>
         </div>
@@ -3645,7 +3800,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const actionsOn = s.flags.enable_linkedin_actions;
         const safeBtn = document.getElementById('btn-safe-mode');
         safeBtn.textContent = actionsOn ? 'Sending: ON' : 'Sending: OFF (Safe Mode)';
-        safeBtn.className = actionsOn ? 'btn warn' : 'btn sec';
+        safeBtn.style.background = actionsOn ? '#d97706' : 'rgba(22,36,9,0.12)';
+        safeBtn.style.color = actionsOn ? '#fff' : 'var(--accent-ink)';
 
         const postingOn = Boolean(s.flags.enable_linkedin_posting);
         const postGateBtn = document.getElementById('btn-posting-gate');
@@ -3703,6 +3859,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if (navPostCnt) navPostCnt.textContent = pendingPostCount;
         document.getElementById('nav-contacts-cnt').textContent = (s.prospects || []).length;
 
+        renderBento(s, lm, leads, postDrafts, readyCount, pendingPostCount);
+
         const searchInput = document.getElementById('searches-input');
         if (searchInput && document.activeElement !== searchInput) {
           searchInput.value = (s.searches || []).join('\n');
@@ -3718,6 +3876,114 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       } catch (e) {
         notify('Could not refresh: ' + e.message);
       }
+    }
+
+    function renderBento(s, lm, leads, postDrafts, readyCount, pendingPostCount) {
+      const prof = (s.flags && s.flags.linkedin_profile) || {};
+      const acctEl = document.getElementById('bento-account');
+      if (acctEl) {
+        const rawName = (prof.name || '').trim();
+        acctEl.textContent = rawName ? rawName.split(/\s+/)[0] : 'Zodiac HR';
+      }
+
+      // 14-day discovery activity strip from lead_metrics.by_date & leads
+      const barsEl = document.getElementById('bento-bars');
+      const readoutEl = document.getElementById('bento-bar-readout');
+      const startEl = document.getElementById('bento-bars-start');
+      if (barsEl) {
+        const qualByDay = { ...(lm.by_date || {}) };
+        const totalByDay = {};
+        (leads || []).forEach(l => {
+          const dKey = String(l.post_published_at || l.detected_at || '').slice(0, 10);
+          if (!dKey || !/^\d{4}-\d{2}-\d{2}$/.test(dKey)) return;
+          totalByDay[dKey] = (totalByDay[dKey] || 0) + 1;
+        });
+        const days = [];
+        const today = new Date();
+        for (let i = 13; i >= 0; i--) {
+          const dt = new Date(today);
+          dt.setDate(dt.getDate() - i);
+          const iso = dt.toISOString().slice(0, 10);
+          const lbl = dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+          const qCnt = Number(qualByDay[iso] || 0);
+          const tCnt = Math.max(qCnt, Number(totalByDay[iso] || 0));
+          days.push({ iso, lbl, total: tCnt, qual: qCnt });
+        }
+        if (startEl && days.length) startEl.textContent = days[0].lbl;
+        const maxDay = Math.max(1, ...days.map(d => d.total));
+        const sig = JSON.stringify(days);
+        if (barsEl.dataset.sig !== sig) {
+          barsEl.dataset.sig = sig;
+          barsEl.innerHTML = days.map((d, idx) => {
+            const h = d.total > 0 ? Math.round(18 + (d.total / maxDay) * 82) : 10;
+            const bg = d.qual > 0 ? 'var(--accent)' : (d.total > 0 ? 'var(--accent2)' : 'var(--border-strong)');
+            const op = d.total > 0 ? (0.45 + (d.total / maxDay) * 0.55).toFixed(2) : '0.35';
+            return `<button type="button" class="bento-bar" data-idx="${idx}" aria-label="${esc(d.lbl)}: ${d.qual} qualified of ${d.total} posts" style="height:${h}%; background:${bg}; opacity:${op};"></button>`;
+          }).join('');
+          barsEl.querySelectorAll('.bento-bar').forEach(btn => {
+            const idx = Number(btn.dataset.idx);
+            const d = days[idx];
+            const show = () => { if (readoutEl) readoutEl.textContent = `${d.lbl} · ${d.qual} buyers / ${d.total} scanned`; };
+            btn.addEventListener('pointerenter', show);
+            btn.addEventListener('focus', show);
+          });
+          barsEl.onpointerleave = () => { if (readoutEl) readoutEl.textContent = 'Daily Buyer Signal'; };
+        }
+      }
+
+      // HR Service Category Allocation bar
+      const allocBar = document.getElementById('bento-alloc-bar');
+      const allocLeg = document.getElementById('bento-alloc-legend');
+      const allocTot = document.getElementById('bento-alloc-total');
+      if (allocBar && allocLeg) {
+        const catMap = lm.by_category || {};
+        const entries = Object.entries(catMap).sort((a, b) => b[1] - a[1]);
+        const sum = entries.reduce((acc, [, v]) => acc + Number(v || 0), 0);
+        if (allocTot) allocTot.textContent = `${sum} ${sum === 1 ? 'lead' : 'leads'}`;
+        const palette = ['var(--accent)', 'var(--accent2)', '#60a5fa', '#94a3b8', '#475569'];
+        const niceLabel = k => {
+          const raw = String(k || 'general_hr').toLowerCase();
+          if (raw === 'noise' || raw === 'other' || raw === 'general') return 'General HR';
+          return raw.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+        };
+        if (!entries.length || sum === 0) {
+          allocBar.innerHTML = `<span class="bento-alloc-seg" style="flex:1; background:var(--border-strong); opacity:0.4;"></span>`;
+          allocLeg.innerHTML = `<li style="grid-column:span 2; color:var(--muted);">Run lead discovery to populate HR service mix.</li>`;
+        } else {
+          const top = entries.slice(0, 4);
+          const rest = entries.slice(4).reduce((acc, [, v]) => acc + Number(v || 0), 0);
+          if (rest > 0) top.push(['other', rest]);
+          allocBar.innerHTML = top.map(([k, v], i) => `<span class="bento-alloc-seg" title="${esc(niceLabel(k))}: ${v}" style="flex-basis:${((v / sum) * 100).toFixed(1)}%; background:${palette[i % palette.length]};"></span>`).join('');
+          allocLeg.innerHTML = top.map(([k, v], i) => `
+            <li>
+              <span class="bento-dot-lbl"><span class="bento-dot" style="background:${palette[i % palette.length]};"></span>${esc(niceLabel(k))}</span>
+              <span class="mono" style="color:var(--muted);">${((v / sum) * 100).toFixed(0)}%</span>
+            </li>
+          `).join('');
+        }
+      }
+
+      // Highlight Lime Tile (AI Signal + Quota)
+      const totalDisc = Number(lm.total_discovered ?? leads.length ?? 0);
+      const sigRate = totalDisc > 0 ? Math.round((readyCount / totalDisc) * 100) : 0;
+      const sigEl = document.getElementById('bento-signal-rate');
+      if (sigEl) sigEl.textContent = `${sigRate}%`;
+      const scored = (leads || []).map(l => Number(l.relevance_score)).filter(n => Number.isFinite(n) && n > 0);
+      const avgScore = scored.length ? Math.round(scored.reduce((a, b) => a + b, 0) / scored.length) : null;
+      const avgEl = document.getElementById('bento-avg-score');
+      if (avgEl) avgEl.textContent = avgScore !== null ? `Avg relevance: ${avgScore}/100` : 'Qualification signal rate';
+
+      const sentCount = (leads || []).filter(l => l.status === 'actioned').length;
+      const dailyLimit = Number((s.rate_limits && (s.rate_limits.comment || s.rate_limits.dm)) || 20);
+      const qPct = dailyLimit > 0 ? Math.min(100, Math.round((sentCount / dailyLimit) * 100)) : 0;
+      const qtEl = document.getElementById('bento-quota-text');
+      if (qtEl) qtEl.textContent = `${sentCount} / ${dailyLimit}`;
+      const qbEl = document.getElementById('bento-quota-bar');
+      if (qbEl) qbEl.style.width = `${qPct}%`;
+      const pqEl = document.getElementById('bento-post-queue');
+      if (pqEl) pqEl.textContent = String(pendingPostCount || 0);
+      const modeEl = document.getElementById('bento-agent-mode');
+      if (modeEl) modeEl.textContent = (s.flags && s.flags.enable_linkedin_actions) ? 'Auto Send' : 'Safe Mode';
     }
 
     function renderSearchChips(queries) {

@@ -2557,7 +2557,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .bento-alloc-seg { border-radius: 8px; transition: flex-basis 600ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease; }
     .bento-alloc-legend {
       margin: 14px 0 0; padding: 0; list-style: none;
-      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px 12px; font-size: 12px;
+      display: grid; grid-template-columns: 1fr; gap: 7px 12px; font-size: 12px;
     }
     .bento-alloc-legend li { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
     .bento-dot-lbl { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import csv
+import hashlib
 import hmac
 import json
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -18,7 +20,7 @@ import redis.asyncio as aioredis
 import yaml
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from sqlalchemy import text
 
 from app.models import (
@@ -167,7 +169,72 @@ app = FastAPI(
     lifespan=_lifespan,
 )
 
-_PUBLIC_PATHS = {"/health", "/live", "/webhook/apify", "/webhook/telegram", "/webhook/whatsapp"}
+_PUBLIC_PATHS = {
+    "/health",
+    "/live",
+    "/login",
+    "/api/auth/login",
+    "/api/auth/logout",
+    "/static/zodiac-logo.webp",
+    "/webhook/apify",
+    "/webhook/telegram",
+    "/webhook/whatsapp",
+}
+_SESSION_COOKIE_NAME = "bd_session"
+_SESSION_TTL_SEC = 7 * 24 * 3600
+
+
+def _session_signing_key(expected_pw: str) -> bytes:
+    secret = os.getenv("SESSION_SECRET", "").strip() or expected_pw
+    return hashlib.sha256(f"zodiac-bd-session-v1:{secret}".encode("utf-8")).digest()
+
+
+def _create_session_token(username: str, expected_pw: str) -> str:
+    exp = int(time.time()) + _SESSION_TTL_SEC
+    payload = f"{username}|{exp}".encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    sig = hmac.new(_session_signing_key(expected_pw), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload_b64}.{sig}"
+
+
+def _verify_session_token(token: str, expected_user: str, expected_pw: str) -> bool:
+    if not token or "." not in token:
+        return False
+    payload_b64, sig = token.rsplit(".", 1)
+    expected_sig = hmac.new(
+        _session_signing_key(expected_pw), payload_b64.encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        return False
+    try:
+        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+        decoded = base64.urlsafe_b64decode(padded).decode("utf-8")
+        user, exp_str = decoded.rsplit("|", 1)
+        return hmac.compare_digest(user, expected_user) and int(exp_str) > int(time.time())
+    except Exception:
+        return False
+
+
+def _is_request_authenticated(request: Request) -> bool:
+    expected_pw = os.getenv("DASHBOARD_PASSWORD", "").strip()
+    if not expected_pw:
+        return True
+    expected_user = os.getenv("DASHBOARD_USERNAME", "admin").strip() or "admin"
+
+    cookie_token = request.cookies.get(_SESSION_COOKIE_NAME, "").strip()
+    if cookie_token and _verify_session_token(cookie_token, expected_user, expected_pw):
+        return True
+
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Basic "):
+        try:
+            decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
+            user, _, pw = decoded.partition(":")
+            if hmac.compare_digest(user, expected_user) and hmac.compare_digest(pw, expected_pw):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 @app.middleware("http")
@@ -177,21 +244,16 @@ async def _dashboard_basic_auth(request: Request, call_next: Any) -> Response:
     if not expected_pw or request.url.path in _PUBLIC_PATHS:
         return await call_next(request)
 
-    expected_user = os.getenv("DASHBOARD_USERNAME", "admin").strip() or "admin"
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Basic "):
-        try:
-            decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
-            user, _, pw = decoded.partition(":")
-            if hmac.compare_digest(user, expected_user) and hmac.compare_digest(pw, expected_pw):
-                return await call_next(request)
-        except Exception:
-            pass
+    if _is_request_authenticated(request):
+        return await call_next(request)
+
+    accept = request.headers.get("accept", "")
+    if request.method == "GET" and not request.url.path.startswith("/api/") and "text/html" in accept:
+        return RedirectResponse(url="/login", status_code=302)
 
     return JSONResponse(
         status_code=401,
         content={"detail": "Authentication required"},
-        headers={"WWW-Authenticate": 'Basic realm="LinkedIn Lead Assistant"'},
     )
 
 _pending_login: dict[str, Any] = {"browser": None, "identity": None, "is_scraper": False}
@@ -276,6 +338,56 @@ def _sync_clients_csv(rows: list[dict[str, Any]]) -> None:
                     "true" if row.get("anonymised") else "false",
                 ]
             )
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request) -> Response:
+    """Serve the Zodiac transparent-glass login page."""
+    if os.getenv("DASHBOARD_PASSWORD", "").strip() and _is_request_authenticated(request):
+        return RedirectResponse(url="/", status_code=302)
+    return HTMLResponse(
+        content=LOGIN_HTML,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+    )
+
+
+@app.post("/api/auth/login")
+async def api_auth_login(request: Request) -> JSONResponse:
+    """Validate dashboard credentials and set an HttpOnly signed session cookie."""
+    expected_pw = os.getenv("DASHBOARD_PASSWORD", "").strip()
+    if not expected_pw:
+        return JSONResponse({"status": "ok"})
+    expected_user = os.getenv("DASHBOARD_USERNAME", "admin").strip() or "admin"
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "")
+    if not (hmac.compare_digest(username, expected_user) and hmac.compare_digest(password, expected_pw)):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    token = _create_session_token(expected_user, expected_pw)
+    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    resp = JSONResponse({"status": "ok"})
+    resp.set_cookie(
+        key=_SESSION_COOKIE_NAME,
+        value=token,
+        max_age=_SESSION_TTL_SEC,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def api_auth_logout() -> JSONResponse:
+    """Clear the dashboard session cookie."""
+    resp = JSONResponse({"status": "logged_out"})
+    resp.delete_cookie(key=_SESSION_COOKIE_NAME, path="/")
+    return resp
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -2188,6 +2300,479 @@ async def export_structured_data(
     )
 
 
+LOGIN_HTML = r"""<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sign in — Zodiac</title>
+  <link rel="icon" type="image/webp" href="/static/zodiac-logo.webp" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000000;
+      color: #f4f4f5;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+    .stage {
+      position: relative;
+      width: 100vw;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px 16px env(safe-area-inset-bottom, 20px);
+      background: #000000;
+      overflow: hidden;
+    }
+    #z-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+      pointer-events: none;
+      display: block;
+    }
+    .zodiac-wordmark {
+      position: fixed;
+      left: 50%;
+      top: calc(50% + min(228px, 31dvh));
+      transform: translate(-50%, 10px);
+      z-index: 5;
+      pointer-events: none;
+      user-select: none;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.52em;
+      padding-left: 0.52em;
+      text-transform: uppercase;
+      color: rgba(255, 255, 255, 0.94);
+      text-shadow: 0 0 22px rgba(200, 249, 82, 0.5);
+      opacity: 0;
+      transition: opacity 600ms cubic-bezier(0.22, 1, 0.36, 1), transform 600ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .zodiac-wordmark.visible {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+    .login-card {
+      position: relative;
+      z-index: 10;
+      width: 100%;
+      max-width: 368px;
+      border-radius: 24px;
+      padding: 28px 26px 24px;
+      background: rgba(8, 8, 10, 0.10);
+      backdrop-filter: blur(1px);
+      -webkit-backdrop-filter: blur(1px);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+      animation: panel-enter 600ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+    @keyframes panel-enter {
+      from { opacity: 0; transform: translateY(14px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .login-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      margin-bottom: 18px;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: rgba(255, 255, 255, 0.9);
+    }
+    .login-brand img {
+      width: 24px;
+      height: 24px;
+      object-fit: contain;
+      border-radius: 6px;
+    }
+    .login-title {
+      margin: 0;
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 32px;
+      font-weight: 500;
+      line-height: 1.15;
+      color: #ffffff;
+      text-wrap: balance;
+    }
+    .login-sub {
+      margin: 6px 0 22px;
+      font-size: 13px;
+      color: rgba(228, 228, 231, 0.72);
+      text-wrap: pretty;
+    }
+    .field { margin-bottom: 14px; }
+    .field label {
+      display: block;
+      margin-bottom: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: rgba(228, 228, 231, 0.84);
+      letter-spacing: 0.02em;
+    }
+    .input-wrap { position: relative; }
+    .field input {
+      width: 100%;
+      border-radius: 12px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(0, 0, 0, 0.42);
+      color: #ffffff;
+      padding: 11px 13px;
+      font-size: 14px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+    }
+    .field input.has-toggle { padding-right: 42px; }
+    .field input::placeholder { color: rgba(161, 161, 170, 0.55); }
+    .field input:focus {
+      border-color: rgba(200, 249, 82, 0.65);
+      background: rgba(0, 0, 0, 0.62);
+      box-shadow: 0 0 0 3px rgba(200, 249, 82, 0.14);
+    }
+    .pw-toggle {
+      position: absolute;
+      right: 8px;
+      top: 50%;
+      transform: translateY(-50%);
+      border: 0;
+      background: transparent;
+      color: rgba(228, 228, 231, 0.7);
+      width: 30px;
+      height: 30px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .pw-toggle:hover { color: #ffffff; background: rgba(255, 255, 255, 0.08); }
+    .err-msg {
+      min-height: 18px;
+      margin: 2px 0 12px;
+      font-size: 12.5px;
+      color: #f87171;
+      opacity: 0;
+      transition: opacity 0.16s ease;
+    }
+    .err-msg.show { opacity: 1; }
+    .submit-btn {
+      width: 100%;
+      border: 0;
+      border-radius: 12px;
+      padding: 12px 16px;
+      font-size: 14px;
+      font-weight: 700;
+      font-family: inherit;
+      cursor: pointer;
+      background: #ffffff;
+      color: #09090b;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      transition: transform 0.12s ease, opacity 0.14s ease, background-color 0.14s ease;
+    }
+    .submit-btn:hover { background: #e4e4e7; }
+    .submit-btn:active { transform: scale(0.985); }
+    .submit-btn:disabled { opacity: 0.65; cursor: not-allowed; }
+    .spinner {
+      width: 15px;
+      height: 15px;
+      border: 2px solid rgba(9, 9, 11, 0.25);
+      border-top-color: #09090b;
+      border-radius: 999px;
+      animation: spin 0.7s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) {
+      .login-card, .zodiac-wordmark, .spinner { animation: none !important; transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <main class="stage">
+    <canvas id="z-canvas" aria-hidden="true"></canvas>
+    <div id="zodiac-wordmark" class="zodiac-wordmark" aria-hidden="true">Zodiac</div>
+
+    <section class="login-card" aria-label="Sign in">
+      <div class="login-brand">
+        <img src="/static/zodiac-logo.webp" alt="Zodiac" />
+        <span>Zodiac Workspace</span>
+      </div>
+
+      <h1 class="login-title">Sign in</h1>
+      <p class="login-sub">Enter your email and password to continue.</p>
+
+      <form id="login-form" novalidate>
+        <div class="field">
+          <label for="login-email">Email</label>
+          <div class="input-wrap">
+            <input id="login-email" name="username" type="email" autocomplete="username" placeholder="name@example.com" required />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="login-password">Password</label>
+          <div class="input-wrap">
+            <input id="login-password" class="has-toggle" name="password" type="password" autocomplete="current-password" placeholder="Enter your password" required />
+            <button id="pw-toggle" type="button" class="pw-toggle" aria-label="Show password">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="login-err" class="err-msg" role="alert"></div>
+
+        <button id="login-submit" type="submit" class="submit-btn">
+          <span id="login-btn-txt">Sign in</span>
+        </button>
+      </form>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const canvas = document.getElementById('z-canvas');
+      const ctx = canvas.getContext('2d');
+      const wordmark = document.getElementById('zodiac-wordmark');
+      const form = document.getElementById('login-form');
+      const emailEl = document.getElementById('login-email');
+      const passEl = document.getElementById('login-password');
+      const toggleEl = document.getElementById('pw-toggle');
+      const errEl = document.getElementById('login-err');
+      const submitBtn = document.getElementById('login-submit');
+      const btnTxt = document.getElementById('login-btn-txt');
+      const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      let focused = false;
+      let targetMorph = 0;
+      let morph = 0;
+      let W = 0, H = 0, DPR = 1;
+
+      function updateTarget() {
+        const hasValue = (emailEl.value.trim().length > 0) || (passEl.value.length > 0);
+        targetMorph = (focused || hasValue) ? 1 : 0;
+        wordmark.classList.toggle('visible', targetMorph === 1);
+      }
+
+      [emailEl, passEl].forEach(el => {
+        el.addEventListener('focus', () => { focused = true; updateTarget(); });
+        el.addEventListener('blur', () => {
+          setTimeout(() => {
+            focused = (document.activeElement === emailEl || document.activeElement === passEl);
+            updateTarget();
+          }, 30);
+        });
+        el.addEventListener('input', () => {
+          errEl.textContent = '';
+          errEl.classList.remove('show');
+          updateTarget();
+        });
+      });
+
+      toggleEl.addEventListener('click', () => {
+        const isPw = passEl.type === 'password';
+        passEl.type = isPw ? 'text' : 'password';
+        toggleEl.setAttribute('aria-label', isPw ? 'Hide password' : 'Show password');
+      });
+
+      function resize() {
+        DPR = Math.min(window.devicePixelRatio || 1, 2);
+        W = window.innerWidth;
+        H = window.innerHeight;
+        canvas.width = Math.floor(W * DPR);
+        canvas.height = Math.floor(H * DPR);
+        ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      }
+      window.addEventListener('resize', resize);
+      resize();
+
+      const TOTAL = 30;
+      const strands = Array.from({ length: TOTAL }, (_, i) => {
+        const seed = Math.sin((i + 1) * 12.9898) * 43758.5453;
+        const r = seed - Math.floor(seed);
+        return {
+          idx: i,
+          rand: r,
+          speed: 0.35 + r * 0.45,
+          phase: i * 0.24 + r * 2.0,
+          lime: i % 5 === 1,
+          width: 0.65 + (i % 6) * 0.18,
+        };
+      });
+
+      function lerp(a, b, t) { return a + (b - a) * t; }
+
+      function getFlowCurve(s, t) {
+        const i = s.idx;
+        const side = (i % 2 === 0) ? 1 : -1;
+        const spread = (i - TOTAL * 0.5) / (TOTAL * 0.5);
+        const drift = Math.sin(t * s.speed + s.phase) * 44;
+        const drift2 = Math.cos(t * s.speed * 0.72 + s.phase) * 48;
+        const cx = W * 0.5;
+        const cy = H * 0.5;
+        const arch = (1 - Math.abs(spread) * 0.4) * H * 0.38 * side;
+        if (side > 0) {
+          return [
+            -W * 0.16, cy + spread * H * 0.62 + drift,
+            cx - W * 0.14, cy - arch - drift2,
+            cx + W * 0.16, cy + arch + drift,
+            W * 1.16, cy - spread * H * 0.58 - drift2,
+          ];
+        }
+        return [
+          W * 1.16, cy + spread * H * 0.56 - drift,
+          cx + W * 0.14, cy + arch + drift2,
+          cx - W * 0.16, cy - arch - drift,
+          -W * 0.16, cy - spread * H * 0.60 + drift2,
+        ];
+      }
+
+      function getZCurve(s, t) {
+        const i = s.idx;
+        const cx = W * 0.5;
+        const cy = H * 0.48;
+        const zw = Math.min(430, W * 0.76);
+        const zh = Math.min(400, H * 0.56);
+        const lx = cx - zw * 0.48;
+        const rx = cx + zw * 0.48;
+        const ty = cy - zh * 0.44;
+        const by = cy + zh * 0.44;
+        const wave = Math.sin(t * 1.15 + s.phase) * 4.0;
+
+        if (i < 10) {
+          // Top bar of Z
+          const f = (i - 4.5) / 4.5;
+          const off = f * 13;
+          return [
+            lx - Math.abs(f) * 8, ty + off,
+            lerp(lx, rx, 0.34), ty + off * 0.7 - wave,
+            lerp(lx, rx, 0.66), ty + off * 0.7 + wave,
+            rx + Math.abs(f) * 6, ty + off * 0.9,
+          ];
+        }
+        if (i < 20) {
+          // Sweeping diagonal of Z
+          const j = i - 10;
+          const f = (j - 4.5) / 4.5;
+          const off = f * 15;
+          return [
+            rx + off * 0.7, ty + off * 0.2,
+            cx + zw * 0.18 + off * 1.15 + wave, cy - zh * 0.14,
+            cx - zw * 0.18 + off * 1.15 - wave, cy + zh * 0.14,
+            lx + off * 0.7, by - off * 0.2,
+          ];
+        }
+        // Bottom bar of Z
+        const k = i - 20;
+        const f = (k - 4.5) / 4.5;
+        const off = f * 13;
+        return [
+          lx - Math.abs(f) * 6, by + off * 0.9,
+          lerp(lx, rx, 0.34), by + off * 0.7 + wave,
+          lerp(lx, rx, 0.66), by + off * 0.7 - wave,
+          rx + Math.abs(f) * 8, by + off,
+        ];
+      }
+
+      function frame(now) {
+        const t = reduced ? 0 : now * 0.001;
+        if (reduced) {
+          morph = targetMorph;
+        } else {
+          morph += (targetMorph - morph) * 0.055;
+        }
+
+        ctx.clearRect(0, 0, W, H);
+        ctx.lineCap = 'round';
+
+        for (let idx = 0; idx < strands.length; idx++) {
+          const s = strands[idx];
+          const a = getFlowCurve(s, t);
+          const b = getZCurve(s, t);
+          const ease = morph * morph * (3 - 2 * morph);
+
+          const x0 = lerp(a[0], b[0], ease);
+          const y0 = lerp(a[1], b[1], ease);
+          const c1x = lerp(a[2], b[2], ease);
+          const c1y = lerp(a[3], b[3], ease);
+          const c2x = lerp(a[4], b[4], ease);
+          const c2y = lerp(a[5], b[5], ease);
+          const x1 = lerp(a[6], b[6], ease);
+          const y1 = lerp(a[7], b[7], ease);
+
+          const baseAlpha = lerp(0.11 + s.rand * 0.16, 0.30 + s.rand * 0.42, ease);
+          ctx.lineWidth = lerp(s.width, s.width * 1.35, ease);
+          ctx.strokeStyle = s.lime
+            ? `rgba(200, 249, 82, ${Math.min(0.85, baseAlpha * 1.25).toFixed(3)})`
+            : `rgba(244, 244, 245, ${baseAlpha.toFixed(3)})`;
+
+          ctx.beginPath();
+          ctx.moveTo(x0, y0);
+          ctx.bezierCurveTo(c1x, c1y, c2x, c2y, x1, y1);
+          ctx.stroke();
+        }
+
+        if (!reduced) requestAnimationFrame(frame);
+      }
+
+      if (reduced) {
+        frame(0);
+      } else {
+        requestAnimationFrame(frame);
+      }
+
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const username = emailEl.value.trim();
+        const password = passEl.value;
+        if (!username || !password) {
+          errEl.textContent = 'Enter both email and password.';
+          errEl.classList.add('show');
+          updateTarget();
+          return;
+        }
+        submitBtn.disabled = true;
+        btnTxt.innerHTML = '<span class="spinner" aria-hidden="true"></span> Signing in...';
+        targetMorph = 1;
+        wordmark.classList.add('visible');
+        try {
+          const res = await fetch('/api/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username, password }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.detail || 'Invalid email or password.');
+          window.location.href = '/';
+        } catch (err) {
+          errEl.textContent = err.message || 'Sign-in failed.';
+          errEl.classList.add('show');
+          submitBtn.disabled = false;
+          btnTxt.textContent = 'Sign in';
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
+"""
+
+
 DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -2832,6 +3417,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="sidebar-footer">
         <span id="li-badge" class="status-pill status-neutral" style="justify-content:center;">Checking LinkedIn...</span>
         <button id="theme-toggle" type="button" class="theme-toggle" style="justify-content:center; width:100%;" onclick="toggleTheme()" aria-label="Toggle dark mode">Dark Mode</button>
+        <button type="button" class="theme-toggle" style="justify-content:center; width:100%;" onclick="logoutDashboard()" aria-label="Sign out">Sign Out</button>
       </div>
     </aside>
 
@@ -3631,8 +4217,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       window.__tt = setTimeout(() => el.classList.add('hidden'), 4200);
     }
 
+    async function logoutDashboard() {
+      try { await fetch('/api/auth/logout', { method: 'POST' }); } catch (_) {}
+      window.location.href = '/login';
+    }
+
     async function api(url, opts = {}) {
       const res = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts });
+      if (res.status === 401) {
+        window.location.href = '/login';
+        throw new Error('Authentication required');
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || 'Request failed');
       return data;

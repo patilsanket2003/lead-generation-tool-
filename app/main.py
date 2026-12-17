@@ -1295,11 +1295,12 @@ async def linkedin_password_login(payload: LinkedInPasswordLoginRequest) -> dict
                         "detail": body_snippet or "LinkedIn sent a 6-digit verification code to your email or phone. Enter it below.",
                     }
 
-                err_el = await page.query_selector("#error-for-password, #error-for-username, [role='alert']")
-                if err_el is not None:
-                    err_txt = (await err_el.inner_text()).strip()
+                err_loc = page.locator("#error-for-password, #error-for-username").locator("visible=true").first
+                if await err_loc.count() > 0:
+                    err_txt = (await err_loc.inner_text()).strip()
                     if err_txt and "sign in" not in err_txt.lower():
                         await sb.close_session()
+                        await write_audit_log_async("WARNING", "linkedin_login", f"Form error on login: {err_txt}")
                         raise HTTPException(status_code=400, detail=err_txt)
             except HTTPException:
                 raise
@@ -1308,19 +1309,83 @@ async def linkedin_password_login(payload: LinkedInPasswordLoginRequest) -> dict
                 continue
 
         cur = (page.url or "").lower()
+        body_snippet = ""
+        try:
+            body_snippet = (
+                await page.evaluate(
+                    "() => (document.body?.innerText || '').split('\\n').filter(Boolean).slice(0, 4).join(' ').trim()"
+                )
+            )[:220]
+        except Exception:
+            pass
+        has_captcha = False
+        try:
+            has_captcha = (
+                await page.locator(
+                    "iframe[src*='captcha'], iframe[src*='arkose'], iframe[src*='funcaptcha'], #captcha-internal"
+                ).count()
+                > 0
+            )
+        except Exception:
+            pass
+
+        if ("checkpoint" in cur or "challenge" in cur) and not has_captcha:
+            _pending_login["browser"] = sb
+            _pending_login["identity"] = identity_name
+            _pending_login["is_scraper"] = payload.is_scraper
+            await write_audit_log_async("INFO", "linkedin_login", f"Waiting for LinkedIn approval at {cur}: {body_snippet}")
+            return {
+                "status": "needs_approval",
+                "identity_name": identity_name,
+                "detail": body_snippet or "Approve the sign-in request in your LinkedIn mobile app, then click Check Approval below.",
+            }
+
         await sb.close_session()
-        if "checkpoint" in cur or "challenge" in cur:
+        await write_audit_log_async("WARNING", "linkedin_login", f"Challenge/timeout url={cur} captcha={has_captcha} text={body_snippet}")
+        if "checkpoint" in cur or "challenge" in cur or has_captcha:
             return {
                 "status": "challenge",
-                "detail": "LinkedIn showed a security puzzle. Sign in on Chrome and use 'Use login cookie instead'.",
+                "detail": "LinkedIn showed a security puzzle from this server IP. Use 'Use cookie instead' or configure PROXY_URL with a residential proxy.",
             }
-        raise HTTPException(status_code=400, detail="Could not complete login. Check email/password or try cookie login.")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Could not complete login ({body_snippet or 'check email/password or try cookie login'}).",
+        )
     except HTTPException:
         raise
     except Exception as exc:
         await sb.close_session()
         await write_audit_log_async("ERROR", "linkedin_login", f"Password login failed: {exc}")
         raise HTTPException(status_code=500, detail=f"Login error: {exc}") from exc
+
+
+@app.post("/api/linkedin/login-check")
+async def linkedin_check_approval() -> dict[str, Any]:
+    """Check whether an in-progress LinkedIn mobile-app push approval completed."""
+    sb: Optional[StealthBrowser] = _pending_login.get("browser")
+    identity_name = str(_pending_login.get("identity") or "bd-bot-1")
+    is_scraper = bool(_pending_login.get("is_scraper"))
+    if sb is None or sb.browser is None or sb.browser.page is None:
+        raise HTTPException(status_code=400, detail="No pending LinkedIn approval session. Click Sign In again.")
+
+    page = sb.browser.page
+    try:
+        for _ in range(12):
+            cur = (page.url or "").lower()
+            cookies = await sb.browser.browser.cookies()
+            has_li_at = any(c.get("name") == "li_at" and bool(c.get("value")) for c in cookies)
+            if "/feed" in cur or "/mynetwork" in cur or (
+                has_li_at and "/login" not in cur and "/checkpoint" not in cur and "/challenge" not in cur
+            ):
+                return await _finalize_login_cookies(sb, identity_name, is_scraper=is_scraper)
+            await asyncio.sleep(0.5)
+        return {
+            "status": "pending",
+            "detail": "Still waiting for approval in your LinkedIn mobile app — tap Yes on your phone, then click Check Approval again.",
+        }
+    except Exception as exc:
+        await _close_pending_login()
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/linkedin/login-code")
@@ -3832,6 +3897,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               </div>
             </div>
 
+            <div id="approval-box" class="hidden" style="margin-top: 10px; padding: 12px; background: var(--soft); border-radius: 8px; border: 1px solid var(--border);">
+              <label>Check your LinkedIn mobile app &amp; tap &ldquo;Yes, it&rsquo;s me&rdquo;, then click below</label>
+              <div class="row">
+                <button type="button" class="btn sm" onclick="checkLoginApproval()">Check Approval</button>
+              </div>
+            </div>
+
             <div id="cookie-login-box" class="hidden" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
               <div class="grid-2">
                 <div>
@@ -4305,13 +4377,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         document.getElementById('li-pass').value = '';
         if (res.status === 'connected') {
           document.getElementById('pin-box').classList.add('hidden');
+          document.getElementById('approval-box').classList.add('hidden');
           msg.textContent = res.detail;
           notify('LinkedIn connected!');
           await refreshState();
         } else if (res.status === 'needs_code') {
           document.getElementById('pin-box').classList.remove('hidden');
+          document.getElementById('approval-box').classList.add('hidden');
           msg.textContent = res.detail;
           notify('Enter the verification code sent by LinkedIn.');
+        } else if (res.status === 'needs_approval') {
+          document.getElementById('approval-box').classList.remove('hidden');
+          document.getElementById('pin-box').classList.add('hidden');
+          msg.textContent = res.detail;
+          notify('Approve the sign-in in your LinkedIn app, then click Check Approval.');
         } else {
           msg.textContent = res.detail || 'Could not sign in.';
           if (res.status === 'challenge') {
@@ -4321,6 +4400,26 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       } catch (e) {
         document.getElementById('li-pass').value = '';
         msg.textContent = 'Sign-in error: ' + e.message;
+        notify(e.message);
+      }
+    }
+
+    async function checkLoginApproval() {
+      const msg = document.getElementById('verify-msg');
+      msg.textContent = 'Checking LinkedIn app approval...';
+      try {
+        const res = await api('/api/linkedin/login-check', { method: 'POST' });
+        if (res.status === 'connected') {
+          document.getElementById('approval-box').classList.add('hidden');
+          msg.textContent = res.detail;
+          notify('LinkedIn connected!');
+          await refreshState();
+        } else {
+          msg.textContent = res.detail || 'Still waiting for approval.';
+          notify('Tap Yes in your LinkedIn app, then click Check Approval again.');
+        }
+      } catch (e) {
+        msg.textContent = e.message;
         notify(e.message);
       }
     }

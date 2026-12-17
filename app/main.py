@@ -2363,30 +2363,55 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       filter: var(--watermark-filter);
       transition: opacity 0.25s ease, filter 0.25s ease;
     }
+    .app-shell {
+      display: flex; min-height: 100vh; position: relative; z-index: 1;
+    }
+    .sidebar {
+      width: 248px; flex-shrink: 0;
+      position: sticky; top: 0; height: 100vh;
+      display: flex; flex-direction: column; justify-content: space-between;
+      padding: 18px 14px;
+      background: var(--header-bg);
+      backdrop-filter: blur(14px) saturate(175%);
+      -webkit-backdrop-filter: blur(14px) saturate(175%);
+      border-right: 1px solid var(--header-border);
+      z-index: 40;
+    }
+    .sidebar-top { display: flex; flex-direction: column; gap: 18px; }
+    .sidebar-section-lbl {
+      font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
+      color: var(--muted); padding: 8px 10px 4px;
+    }
+    .sidebar-footer {
+      display: flex; flex-direction: column; gap: 8px;
+      padding-top: 12px; border-top: 1px solid var(--border);
+    }
+    .main-area {
+      flex: 1; min-width: 0; display: flex; flex-direction: column;
+    }
     .app-header {
-      position: sticky; top: 0; z-index: 40;
+      position: sticky; top: 0; z-index: 30;
       background: var(--header-bg);
       backdrop-filter: blur(12px) saturate(175%);
       -webkit-backdrop-filter: blur(12px) saturate(175%);
       border-bottom: 1px solid var(--header-border);
-      box-shadow: var(--header-shadow);
     }
     .header-inner {
-      max-width: 1200px; margin: 0 auto; padding: 12px 20px;
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px;
-      transition: max-width 0.15s ease;
+      max-width: 1260px; margin: 0 auto; padding: 11px 24px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      min-height: 56px;
     }
-    .header-inner.wide { max-width: 1440px; }
+    .header-inner.wide { max-width: 1500px; }
     .shell {
-      position: relative; z-index: 1;
-      max-width: 1200px; margin: 0 auto; padding: 22px 20px 56px;
+      position: relative; z-index: 1; width: 100%;
+      max-width: 1260px; margin: 0 auto; padding: 24px 24px 56px;
       background: transparent;
       transition: max-width 0.15s ease;
     }
-    .shell.wide { max-width: 1440px; }
-    .brand { display: flex; align-items: center; gap: 11px; }
+    .shell.wide { max-width: 1500px; }
+    .brand { display: flex; align-items: center; gap: 11px; padding: 2px 4px; }
     .brand-mark {
-      width: 38px; height: 38px; border-radius: 9px;
+      width: 36px; height: 36px; border-radius: 10px;
       background: var(--brand-mark-bg);
       border: 1px solid var(--border);
       padding: 3px;
@@ -2396,24 +2421,29 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       overflow: hidden;
     }
     .brand-mark img { width: 100%; height: 100%; object-fit: contain; display: block; }
-    .brand h1 { margin: 0; font-size: 16.5px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; }
-    .brand p { margin: 1px 0 0; font-size: 12px; color: var(--muted); }
+    .brand h1 { margin: 0; font-size: 15px; font-weight: 750; letter-spacing: -0.02em; line-height: 1.2; }
+    .brand p { margin: 2px 0 0; font-size: 11.5px; color: var(--muted); }
     .nav {
-      display: flex; flex-wrap: wrap; gap: 4px;
-      background: var(--nav-bg); padding: 4px; border-radius: 11px;
-      border: 1px solid var(--nav-border);
-      box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.04);
+      display: flex; flex-direction: column; gap: 3px;
+      background: transparent; padding: 0; border: 0; box-shadow: none;
     }
     .nav button {
-      background: transparent; color: var(--muted); border: 0; padding: 6px 13px;
-      border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer;
-      display: inline-flex; align-items: center; gap: 6px; transition: all 0.14s ease;
+      width: 100%; justify-content: space-between;
+      background: transparent; color: var(--muted); border: 1px solid transparent;
+      padding: 8px 11px; border-radius: 9px; font-size: 13px; font-weight: 600; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 8px; transition: all 0.14s ease;
+      text-align: left;
     }
     .nav button:hover { color: var(--text); background: var(--nav-hover); }
     .nav button.active {
-      background: var(--nav-active-bg); color: var(--text);
-      box-shadow: var(--nav-active-shadow);
+      background: var(--primary-soft); color: var(--text);
+      border-color: var(--pill-query-border);
+      box-shadow: none;
     }
+    .nav-label { display: inline-flex; align-items: center; gap: 9px; }
+    .nav-ico { width: 15px; height: 15px; opacity: 0.78; flex-shrink: 0; }
+    .nav button.active .nav-ico { opacity: 1; color: var(--primary); }
+    .mobile-only { display: none !important; }
     .nav-count {
       font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
       background: var(--border); color: var(--text-secondary);
@@ -2473,12 +2503,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .btn.sm { padding: 6px 11px; font-size: 12px; border-radius: 7px; }
     .btn.warn { background: #d97706; }
     .btn.warn:hover { background: #b45309; }
-    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 16px; }
+    .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
     .stat {
-      background: var(--card); border: 1px solid var(--glass-border); border-radius: 14px;
-      padding: 14px 18px; box-shadow: var(--glass-shadow);
-      backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur);
+      background: var(--card); border: 1px solid var(--glass-border); border-radius: 12px;
+      padding: 14px 16px; box-shadow: var(--glass-shadow);
+      backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: blur(12px);
+      border-top: 2px solid var(--border-strong);
+      font-variant-numeric: tabular-nums;
     }
+    .stat.accent-blue { border-top-color: var(--primary); }
+    .stat.accent-ok { border-top-color: var(--ok-text); }
+    .stat.accent-warn { border-top-color: var(--warn-text); }
     .stat-num { font-size: 26px; font-weight: 750; line-height: 1.15; letter-spacing: -0.02em; }
     .stat-lbl { font-size: 12px; font-weight: 600; color: var(--muted); margin-top: 3px; }
     .query-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
@@ -2603,25 +2638,31 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .stat { transition: transform 0.14s ease, border-color 0.14s ease; }
     .stat:hover, .lead:hover { border-color: var(--border-strong); }
     .header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; justify-content: flex-end; }
-    @media (max-width: 1024px) {
-      .header-inner { padding: 11px 16px; }
-      .shell { padding: 18px 16px 48px; }
-      .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    }
-    @media (max-width: 768px) {
+    @media (max-width: 960px) {
       html, body { overflow-x: hidden; }
-      .header-inner { flex-direction: column; align-items: stretch; gap: 10px; padding: 10px 14px; }
-      .header-actions { justify-content: space-between; width: 100%; }
+      .app-shell { flex-direction: column; }
+      .sidebar {
+        width: 100%; height: auto; position: sticky; top: 0;
+        padding: 10px 14px; border-right: 0; border-bottom: 1px solid var(--header-border);
+        gap: 8px;
+      }
+      .sidebar-top { gap: 8px; }
+      .sidebar-section-lbl, .sidebar-footer { display: none; }
+      .mobile-only { display: inline-flex !important; }
+      .app-header { display: none; }
       .nav {
-        width: 100%; flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch;
-        scrollbar-width: none; gap: 4px;
+        flex-direction: row; flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch;
+        scrollbar-width: none; gap: 4px; background: var(--nav-bg); padding: 4px; border-radius: 10px;
+        border: 1px solid var(--nav-border);
       }
       .nav::-webkit-scrollbar { display: none; }
-      .nav button { white-space: nowrap; flex-shrink: 0; padding: 6px 11px; font-size: 12.5px; }
-      .shell { padding: 14px 12px 44px; }
+      .nav button { width: auto; white-space: nowrap; flex-shrink: 0; padding: 6px 11px; font-size: 12.5px; }
+      .shell { padding: 16px 14px 44px; }
+      .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+    }
+    @media (max-width: 640px) {
       .section-head { flex-direction: column; align-items: stretch; }
       .section-head > .row { width: 100%; }
-      .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
       .stat { padding: 12px 13px; }
       .stat-num { font-size: 22px; }
       .card { padding: 14px 14px; border-radius: 12px; }
@@ -2630,10 +2671,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       .chip { white-space: nowrap; flex-shrink: 0; }
       .sheet-wrap { max-height: 58vh; }
       .toast { left: 12px; right: 12px; bottom: 12px; max-width: none; }
-    }
-    @media (max-width: 480px) {
       .brand p { display: none; }
-      .stats { grid-template-columns: 1fr 1fr; }
       .grid-2, .draft-grid { grid-template-columns: 1fr !important; }
       select.sel { width: 100%; }
       .query-add-row input { min-width: 0; width: 100%; }
@@ -2644,60 +2682,107 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <div class="bg-watermark" aria-hidden="true">
     <img src="/static/zodiac-logo.webp" alt="" />
   </div>
-  <header class="app-header">
-    <div id="header-inner" class="header-inner">
-      <div class="brand">
-        <div class="brand-mark"><img src="/static/zodiac-logo.webp" alt="Zodiac HR Consultants" /></div>
-        <div>
-          <h1>Zodiac HR Intelligence</h1>
-          <p>Find external HR buyers, craft job posts, and approve outreach.</p>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Workspace navigation">
+      <div class="sidebar-top">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+          <div class="brand">
+            <div class="brand-mark"><img src="/static/zodiac-logo.webp" alt="Zodiac HR Consultants" /></div>
+            <div>
+              <h1>Zodiac HR SaaS</h1>
+              <p>B2B Lead Intelligence</p>
+            </div>
+          </div>
+          <button type="button" class="theme-toggle mobile-only" onclick="toggleTheme()" aria-label="Toggle theme">&#9728;</button>
         </div>
-      </div>
-      <div class="header-actions">
-        <span id="li-badge" class="status-pill status-neutral">Checking LinkedIn...</span>
-        <button id="theme-toggle" type="button" class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle dark mode">Dark Mode</button>
+
         <nav class="nav" aria-label="Primary sections">
-          <button id="nav-leads" class="active" onclick="goTab('leads')">Leads <span id="nav-leads-cnt" class="nav-count">0</span></button>
-          <button id="nav-post" onclick="goTab('post')">Post Studio <span id="nav-post-cnt" class="nav-count">0</span></button>
-          <button id="nav-contacts" onclick="goTab('contacts')">Contacts <span id="nav-contacts-cnt" class="nav-count">0</span></button>
-          <button id="nav-data" onclick="goTab('data')">Data Sheet</button>
-          <button id="nav-free-lab" onclick="goTab('free-lab')">Free Lab <span class="nav-count">Trial</span></button>
-          <button id="nav-setup" onclick="goTab('setup')">Setup</button>
-          <button id="nav-activity" onclick="goTab('activity')">Activity</button>
+          <div class="sidebar-section-lbl">Growth &amp; Pipeline</div>
+          <button id="nav-leads" class="active" onclick="goTab('leads')">
+            <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>Buyer Leads</span>
+            <span id="nav-leads-cnt" class="nav-count">0</span>
+          </button>
+          <button id="nav-post" onclick="goTab('post')">
+            <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 8h10M7 12h6M7 16h8"/></svg>Post Studio</span>
+            <span id="nav-post-cnt" class="nav-count">0</span>
+          </button>
+          <button id="nav-contacts" onclick="goTab('contacts')">
+            <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>Contacts</span>
+            <span id="nav-contacts-cnt" class="nav-count">0</span>
+          </button>
+          <button id="nav-data" onclick="goTab('data')">
+            <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3h18v18H3zM3 9h18M9 21V9"/></svg>Data Sheet</span>
+          </button>
+
+          <div class="sidebar-section-lbl">Trial &amp; Settings</div>
+          <button id="nav-free-lab" onclick="goTab('free-lab')">
+            <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3h6v4l4 9a2 2 0 0 1-1.8 3H6.8A2 2 0 0 1 5 16l4-9V3z"/></svg>Free Lab</span>
+            <span class="nav-count">Trial</span>
+          </button>
+          <button id="nav-setup" onclick="goTab('setup')">
+            <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>Setup</span>
+          </button>
+          <button id="nav-activity" onclick="goTab('activity')">
+            <span class="nav-label"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>Activity</span>
+          </button>
         </nav>
       </div>
-    </div>
-  </header>
 
-  <div class="shell">
+      <div class="sidebar-footer">
+        <span id="li-badge" class="status-pill status-neutral" style="justify-content:center;">Checking LinkedIn...</span>
+        <button id="theme-toggle" type="button" class="theme-toggle" style="justify-content:center; width:100%;" onclick="toggleTheme()" aria-label="Toggle dark mode">Dark Mode</button>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="app-header">
+        <div id="header-inner" class="header-inner">
+          <div style="font-size:13px; font-weight:650; color:var(--text-secondary);" id="topbar-crumb">Growth &amp; Pipeline / Buyer Leads</div>
+          <div class="row">
+            <span class="status-pill status-ok">Engine: Apify Safe Mode</span>
+            <button type="button" class="btn sec sm" onclick="refreshState()">Refresh Data</button>
+          </div>
+        </div>
+      </header>
+
+      <div class="shell">
     <!-- TAB 1: LEADS -->
     <section id="tab-leads">
       <div class="section-head">
         <div>
           <h2 class="section-title">HR Buyer Leads</h2>
-          <p class="section-sub">Qualified external organizations seeking recruitment, staffing, payroll, compliance, or training partners &mdash; scored 0&ndash;100.</p>
+          <p class="section-sub">Qualified organizations seeking external recruitment, staffing, payroll, compliance, or training partners &mdash; scored 0&ndash;100.</p>
         </div>
         <div class="row">
           <button class="btn" onclick="findNewLeads()">Find New Leads Now</button>
           <button id="btn-safe-mode" class="btn sec" onclick="toggleSafeMode()">Sending: OFF (Safe Mode)</button>
-          <button class="btn sec sm" onclick="refreshState()">Refresh</button>
         </div>
       </div>
 
       <div class="stats">
-        <div class="stat"><div id="st-total" class="stat-num">0</div><div class="stat-lbl">Posts Discovered</div></div>
-        <div class="stat"><div id="st-ready" class="stat-num">0</div><div class="stat-lbl">Qualified (HOT + WARM)</div></div>
-        <div class="stat"><div id="st-hot" class="stat-num">0</div><div class="stat-lbl">HOT (90&ndash;100) / WARM (75&ndash;89)</div></div>
-        <div class="stat"><div id="st-review" class="stat-num">0</div><div class="stat-lbl">Needs Review (50&ndash;74)</div></div>
-        <div class="stat"><div id="st-rejected" class="stat-num">0</div><div class="stat-lbl">Rejected / Duplicates Removed</div></div>
-        <div class="stat"><div id="st-sent" class="stat-num">0</div><div class="stat-lbl">Replies Sent</div></div>
+        <div class="stat accent-ok"><div id="st-ready" class="stat-num">0</div><div class="stat-lbl">Qualified Buyers (HOT+WARM)</div></div>
+        <div class="stat accent-blue"><div id="st-hot" class="stat-num">0</div><div class="stat-lbl">HOT (90+) / WARM (75&ndash;89)</div></div>
+        <div class="stat"><div id="st-total" class="stat-num">0</div><div class="stat-lbl">Total Posts Discovered</div></div>
+        <div class="stat accent-warn"><div id="st-sent" class="stat-num">0</div><div class="stat-lbl">Replies Sent</div></div>
+      </div>
+
+      <div class="row" style="justify-content:space-between; margin-bottom:14px; font-size:12px; color:var(--muted);">
+        <div>
+          <strong>Pipeline Funnel:</strong>
+          Needs Review (50&ndash;74): <strong id="st-review" style="color:var(--warn-text);">0</strong> &middot;
+          Rejected / Duplicates Filtered: <strong id="st-rejected" style="color:var(--text);">0 / 0</strong>
+        </div>
+        <div class="row">
+          <button type="button" class="btn sec sm" onclick="document.getElementById('ld-query-card').classList.toggle('hidden')">Search Queries &#9662;</button>
+          <button type="button" class="btn sec sm" onclick="document.getElementById('ld-breakdown-box').classList.toggle('hidden')">Analytics &#9662;</button>
+        </div>
       </div>
 
       <div id="ld-breakdown-box" class="card hidden" style="padding: 12px 16px;">
         <div id="ld-breakdown-content" class="hint" style="margin:0;"></div>
       </div>
 
-      <div class="card">
+      <div id="ld-query-card" class="card hidden">
         <div class="card-header" style="margin-bottom:10px;">
           <div>
             <h2>What to Search For on LinkedIn</h2>
@@ -3372,6 +3457,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <pre id="fl-profile-raw" class="hidden" style="margin-top:12px; padding:12px; border-radius:8px; background:var(--soft); font-size:11.5px; overflow:auto; max-height:320px;"></pre>
       </div>
     </section>
+      </div>
+    </div>
   </div>
 
   <div id="toast" class="toast hidden"></div>
@@ -3406,6 +3493,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       activeTab = tab;
       document.querySelector('.shell').classList.toggle('wide', tab === 'data');
       document.getElementById('header-inner').classList.toggle('wide', tab === 'data');
+      const crumbs = {
+        'leads': 'Growth & Pipeline / HR Buyer Leads',
+        'post': 'Growth & Pipeline / Post Studio',
+        'contacts': 'Growth & Pipeline / Decision-Maker Contacts',
+        'data': 'Growth & Pipeline / Spreadsheet & Export',
+        'free-lab': 'Trial & Settings / Free Scraper Lab (Trial)',
+        'setup': 'Trial & Settings / Workspace Setup',
+        'activity': 'Trial & Settings / Activity & Alerts',
+      };
+      const cr = document.getElementById('topbar-crumb');
+      if (cr) cr.textContent = crumbs[tab] || 'Zodiac HR SaaS';
       ['leads', 'post', 'contacts', 'data', 'free-lab', 'setup', 'activity'].forEach(t => {
         document.getElementById('nav-' + t).className = (t === tab ? 'active' : '');
         document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);

@@ -1,0 +1,5 @@
+# Set OCI_DOMAIN in .env (e.g. bd.yourdomain.com) or use :80 for initial IP access.
+{$OCI_DOMAIN::80} {
+    reverse_proxy api:8000
+}
+

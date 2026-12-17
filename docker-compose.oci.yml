@@ -1,0 +1,41 @@
+# Oracle Cloud (OCI ARM64 VM.Standard.A1.Flex) production override.
+# Usage on OCI:
+#   docker compose -f docker-compose.yml -f docker-compose.oci.yml --profile automation up -d --build
+
+services:
+  api:
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      SCRAPER_STRICT_ISOLATION: ${SCRAPER_STRICT_ISOLATION:-true}
+      REQUIRE_SCRAPER_PROXY: ${REQUIRE_SCRAPER_PROXY:-true}
+
+  celery_worker:
+    environment:
+      SCRAPER_STRICT_ISOLATION: ${SCRAPER_STRICT_ISOLATION:-true}
+      REQUIRE_SCRAPER_PROXY: ${REQUIRE_SCRAPER_PROXY:-true}
+
+  celery_beat:
+    profiles:
+      - automation
+    environment:
+      SCRAPER_STRICT_ISOLATION: ${SCRAPER_STRICT_ISOLATION:-true}
+      REQUIRE_SCRAPER_PROXY: ${REQUIRE_SCRAPER_PROXY:-true}
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile.oci:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+
+volumes:
+  caddy_data:
+  caddy_config:
+

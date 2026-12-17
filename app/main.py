@@ -8,6 +8,7 @@ import csv
 import hmac
 import json
 import os
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -40,10 +41,14 @@ from app.models.schemas import (
     ChatGPTVerifyCodeRequest,
     ClientPlacementCreate,
     DraftUpdateRequest,
+    FreeLabRunRequest,
+    FreeLabScoreRequest,
     GatesUpdateRequest,
+    HRCatalogueUpdateRequest,
     HealthResponse,
     ImageProviderSwitchRequest,
     LeadFinderRequest,
+    LeadFollowUpUpdateRequest,
     LinkedInConnectRequest,
     LinkedInPasswordLoginRequest,
     LinkedInVerifyCodeRequest,
@@ -52,6 +57,7 @@ from app.models.schemas import (
     PostDraftUpdateRequest,
     PostPlanRequest,
     RubricRuleDecisionRequest,
+    ScraperConfigUpdateRequest,
     SearchesUpdateRequest,
     TelegramUpdatePayload,
     TriggerResponse,
@@ -79,6 +85,19 @@ from app.services.image_providers import (
     get_image_rate_status,
     is_image_provider_enabled,
     set_active_image_provider,
+)
+from app.services.keyword_intelligence import (
+    generate_smart_search_queries,
+    load_hr_catalogue,
+    save_hr_catalogue,
+)
+from app.services.lead_scoring import enrich_company_email_waterfall, score_post_preview
+from app.services.scraper_guard import (
+    add_scraper_identity,
+    clear_scraper_lock,
+    get_scraper_health_snapshot,
+    pick_healthy_scraper_identity,
+    save_scraper_config,
 )
 from app.services.post_studio import (
     approve_post_draft,
@@ -109,6 +128,12 @@ from app.services.whatsapp_bot import (
 from app.tasks.actor import execute_outreach
 from app.tasks.analyser import analyse_post
 from app.tasks.enrichment import enrich_prospect, find_b2b_leads
+from app.tasks.free_lab import (
+    clear_free_lab_state,
+    load_free_lab_state,
+    run_free_lab_task,
+    save_free_lab_state,
+)
 from app.tasks.publisher import publish_linkedin_post
 from app.tasks.watcher import SEARCHES_PATH, load_search_queries, watch_for_posts
 
@@ -169,7 +194,7 @@ async def _dashboard_basic_auth(request: Request, call_next: Any) -> Response:
         headers={"WWW-Authenticate": 'Basic realm="LinkedIn Lead Assistant"'},
     )
 
-_pending_login: dict[str, Any] = {"browser": None, "identity": None}
+_pending_login: dict[str, Any] = {"browser": None, "identity": None, "is_scraper": False}
 
 
 def _upsert_env_key(key: str, value: str) -> None:
@@ -402,38 +427,77 @@ async def get_state() -> dict[str, Any]:
 
             leads_res = await session.execute(
                 text(
-                    "SELECT p.id, p.source_post_id, p.author_name, p.author_url, p.author_headline, "
-                    "p.company, p.post_text, p.detected_at, p.status, "
-                    "a.role, a.skills, a.industry, a.lead_score, a.llm_raw, "
+                    "SELECT p.id, p.source_post_id, p.canonical_post_url, p.author_name, p.author_url, p.author_headline, "
+                    "p.company, p.post_text, p.detected_at, p.post_published_at, p.is_duplicate, p.status, "
+                    "p.follow_up_status, p.follow_up_notes, "
+                    "a.role, a.skills, a.industry, a.lead_score, a.priority, a.service_category, a.required_service, "
+                    "a.location AS req_location, a.urgency, a.hiring_volume, a.buyer_intent, a.evidence_quote, "
+                    "a.contact_info, a.score_breakdown, a.matched_keywords, a.llm_raw, "
                     "c.client_name AS matched_client_name, c.anonymised AS matched_client_anonymised "
                     "FROM posts p "
                     "LEFT JOIN LATERAL ("
                     "  SELECT * FROM analyses a2 WHERE a2.post_id = p.id ORDER BY a2.id DESC LIMIT 1"
                     ") a ON TRUE "
                     "LEFT JOIN clients_experience c ON c.id = a.matched_client_id "
-                    "ORDER BY p.id DESC LIMIT 50"
+                    "ORDER BY p.id DESC LIMIT 150"
                 )
             )
             for r in leads_res.mappings().all():
                 llm_raw = r["llm_raw"] or {}
                 analysis_obj = llm_raw.get("analysis") or {}
                 match_obj = llm_raw.get("match") or {}
+                raw_score = r["lead_score"]
+                prio = r.get("priority") or analysis_obj.get("priority")
+                # Normalize legacy 1-10 scores to 0-100 if priority wasn't populated yet
+                if raw_score is not None and not prio and int(raw_score) <= 10:
+                    display_score = int(raw_score) * 10
+                else:
+                    display_score = int(raw_score) if raw_score is not None else 0
+                if not prio:
+                    if r["status"] in {"qualified", "actioned"} and display_score >= 90:
+                        prio = "HOT"
+                    elif r["status"] in {"qualified", "actioned"}:
+                        prio = "WARM"
+                    elif r["status"] == "review":
+                        prio = "REVIEW"
+                    else:
+                        prio = "REJECT"
                 leads.append(
                     {
                         "id": r["id"],
                         "source_post_id": r["source_post_id"],
-                        "post_url": _resolve_post_url(r["source_post_id"]),
+                        "post_url": _resolve_post_url(r.get("canonical_post_url") or r["source_post_id"]),
                         "author_name": r["author_name"],
                         "author_url": r["author_url"],
                         "author_headline": r["author_headline"],
-                        "company": r["company"],
+                        "company": r["company"] or analysis_obj.get("company_name"),
                         "post_text": r["post_text"],
                         "detected_at": r["detected_at"].isoformat() if r["detected_at"] else None,
+                        "post_published_at": (
+                            r["post_published_at"].isoformat()
+                            if r.get("post_published_at")
+                            else (r["detected_at"].isoformat() if r["detected_at"] else None)
+                        ),
+                        "is_duplicate": bool(r.get("is_duplicate")),
                         "status": r["status"],
+                        "follow_up_status": r.get("follow_up_status") or "new",
+                        "follow_up_notes": r.get("follow_up_notes") or "",
+                        "priority": prio,
+                        "service_category": r.get("service_category") or analysis_obj.get("service_category") or "noise",
+                        "required_service": r.get("required_service") or analysis_obj.get("required_service") or r["role"],
+                        "requirement_description": analysis_obj.get("requirement_description"),
+                        "location": r.get("req_location") or analysis_obj.get("requirement_location") or analysis_obj.get("company_location"),
+                        "urgency": r.get("urgency") or analysis_obj.get("urgency") or "not_specified",
+                        "hiring_volume": r.get("hiring_volume") or analysis_obj.get("hiring_volume"),
+                        "buyer_intent": r.get("buyer_intent") or analysis_obj.get("buyer_intent") or "UNCERTAIN",
+                        "evidence_quote": r.get("evidence_quote") or analysis_obj.get("evidence_quote"),
+                        "contact_info": r.get("contact_info") or analysis_obj.get("contact_info"),
+                        "matched_keywords": list(r.get("matched_keywords") or analysis_obj.get("matched_keywords") or []),
+                        "score_breakdown": r.get("score_breakdown") or analysis_obj.get("score_breakdown") or {},
                         "role": r["role"],
                         "skills": list(r["skills"] or []),
                         "industry": r["industry"],
-                        "lead_score": r["lead_score"],
+                        "lead_score": display_score,
                         "reason": analysis_obj.get("reason"),
                         "match_why": match_obj.get("why"),
                         "match_confidence": match_obj.get("confidence"),
@@ -544,6 +608,56 @@ async def get_state() -> dict[str, Any]:
 
     image_jobs_summary = await get_image_jobs_summary()
 
+    by_category: dict[str, int] = {}
+    by_location: dict[str, int] = {}
+    by_industry: dict[str, int] = {}
+    by_date: dict[str, int] = {}
+    hot_leads = 0
+    warm_leads = 0
+    review_leads = 0
+    rejected_posts = 0
+    duplicates_removed = 0
+    qualified_leads = 0
+
+    for item in leads:
+        if item.get("is_duplicate") or item.get("status") == "duplicate":
+            duplicates_removed += 1
+            continue
+        pr = str(item.get("priority") or "REJECT")
+        st = str(item.get("status") or "")
+        if st in {"qualified", "actioned"} or pr in {"HOT", "WARM"}:
+            qualified_leads += 1
+            if pr == "HOT":
+                hot_leads += 1
+            else:
+                warm_leads += 1
+            cat = str(item.get("service_category") or "other")
+            loc = str(item.get("location") or "Not specified")
+            ind = str(item.get("industry") or "Not specified")
+            day = str((item.get("post_published_at") or item.get("detected_at") or "")[:10] or "Unknown")
+            by_category[cat] = by_category.get(cat, 0) + 1
+            by_location[loc] = by_location.get(loc, 0) + 1
+            by_industry[ind] = by_industry.get(ind, 0) + 1
+            by_date[day] = by_date.get(day, 0) + 1
+        elif st == "review" or pr == "REVIEW":
+            review_leads += 1
+        else:
+            rejected_posts += 1
+
+    lead_metrics = {
+        "total_discovered": counts.get("posts", len(leads)),
+        "qualified_leads": qualified_leads,
+        "hot_leads": hot_leads,
+        "warm_leads": warm_leads,
+        "review_leads": review_leads,
+        "rejected_posts": rejected_posts,
+        "duplicates_removed": duplicates_removed,
+        "by_category": by_category,
+        "by_location": by_location,
+        "by_industry": by_industry,
+        "by_date": by_date,
+    }
+
     return {
         "health": {
             "database": "connected" if db_connected else "disconnected",
@@ -574,6 +688,7 @@ async def get_state() -> dict[str, Any]:
             "linkedin_profile": get_connected_linkedin_profile(identity_name),
         },
         "counts": counts,
+        "lead_metrics": lead_metrics,
         "searches": queries,
         "rate_limits": daily_caps,
         "clients": clients,
@@ -850,9 +965,12 @@ async def connect_linkedin_session(payload: LinkedInConnectRequest) -> dict[str,
         cookie_path = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
         cookie_path.write_text(json.dumps(cookies, indent=2), encoding="utf-8")
 
-        set_active_identity_name(identity_name)
-        clear_connected_linkedin_profile(identity_name)
-        _upsert_env_key("STEALTH_IDENTITY_NAME", identity_name)
+        if payload.is_scraper:
+            add_scraper_identity(identity_name)
+        else:
+            set_active_identity_name(identity_name)
+            clear_connected_linkedin_profile(identity_name)
+            _upsert_env_key("STEALTH_IDENTITY_NAME", identity_name)
 
         await write_audit_log_async(
             "INFO",
@@ -875,6 +993,7 @@ async def _close_pending_login() -> None:
     sb = _pending_login.get("browser")
     _pending_login["browser"] = None
     _pending_login["identity"] = None
+    _pending_login["is_scraper"] = False
     if sb is not None:
         try:
             await sb.close_session()
@@ -922,19 +1041,27 @@ async def _extract_feed_profile(page: Any) -> dict[str, str]:
     return {"name": "", "headline": "", "profile_url": ""}
 
 
-async def _finalize_login_cookies(sb: StealthBrowser, identity_name: str) -> dict[str, Any]:
+async def _finalize_login_cookies(
+    sb: StealthBrowser,
+    identity_name: str,
+    is_scraper: bool = False,
+) -> dict[str, Any]:
     SESSIONS_COOKIE_DIR.mkdir(parents=True, exist_ok=True)
     cookie_path = SESSIONS_COOKIE_DIR / f"{identity_name}.cookies.json"
     await sb.browser.save_cookies_to_file(str(cookie_path))
-    set_active_identity_name(identity_name)
-    _upsert_env_key("STEALTH_IDENTITY_NAME", identity_name)
+    if is_scraper:
+        add_scraper_identity(identity_name)
+        clear_scraper_lock(identity_name)
+    else:
+        set_active_identity_name(identity_name)
+        _upsert_env_key("STEALTH_IDENTITY_NAME", identity_name)
     profile: dict[str, str] = {}
     try:
         if "/feed" not in (sb.browser.page.url or "").lower():
             await sb.browser.page.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=20000)
         await asyncio.sleep(1.5)
         profile = await _extract_feed_profile(sb.browser.page)
-        if profile.get("name"):
+        if profile.get("name") and not is_scraper:
             set_connected_linkedin_profile(
                 identity_name,
                 name=profile["name"],
@@ -946,17 +1073,21 @@ async def _finalize_login_cookies(sb: StealthBrowser, identity_name: str) -> dic
     await write_audit_log_async(
         "INFO",
         "linkedin_login",
-        f"Interactive API sign-in succeeded for '{identity_name}'" + (f" ({profile.get('name')})" if profile.get("name") else "") + ".",
+        f"Interactive API sign-in succeeded for '{identity_name}'"
+        + (" [burner scraper]" if is_scraper else "")
+        + (f" ({profile.get('name')})" if profile.get("name") else "")
+        + ".",
     )
     await _close_pending_login()
     return {
         "status": "connected",
         "identity_name": identity_name,
+        "is_scraper": is_scraper,
         "profile": profile,
         "detail": (
-            f"Signed into LinkedIn as {profile['name']}!"
+            f"Signed into {'scraper account' if is_scraper else 'LinkedIn'} as {profile['name']} ({identity_name})!"
             if profile.get("name")
-            else "Signed into LinkedIn and saved your session!"
+            else f"Signed in and saved session under {identity_name}!"
         ),
     }
 
@@ -1002,7 +1133,7 @@ async def linkedin_password_login(payload: LinkedInPasswordLoginRequest) -> dict
 
         # Already logged in via existing cookies
         if "/feed" in (page.url or "").lower():
-            return await _finalize_login_cookies(sb, identity_name)
+            return await _finalize_login_cookies(sb, identity_name, is_scraper=payload.is_scraper)
 
         email_loc = page.locator("input#username, input[name='session_key'], input[type='email']").locator("visible=true").first
         pass_loc = page.locator("input#password, input[name='session_password'], input[type='password']").locator("visible=true").first
@@ -1030,7 +1161,7 @@ async def linkedin_password_login(payload: LinkedInPasswordLoginRequest) -> dict
                 if "/feed" in cur or "/mynetwork" in cur or (
                     has_li_at and "/login" not in cur and "/checkpoint" not in cur and "/challenge" not in cur
                 ):
-                    return await _finalize_login_cookies(sb, identity_name)
+                    return await _finalize_login_cookies(sb, identity_name, is_scraper=payload.is_scraper)
 
                 pin_loc = page.locator(
                     "input[placeholder='------'], input[autocomplete='one-time-code'], "
@@ -1042,6 +1173,7 @@ async def linkedin_password_login(payload: LinkedInPasswordLoginRequest) -> dict
                     )
                     _pending_login["browser"] = sb
                     _pending_login["identity"] = identity_name
+                    _pending_login["is_scraper"] = payload.is_scraper
                     return {
                         "status": "needs_code",
                         "identity_name": identity_name,
@@ -1081,6 +1213,7 @@ async def linkedin_submit_code(payload: LinkedInVerifyCodeRequest) -> dict[str, 
     """Submit a LinkedIn 2FA / email verification code to complete sign-in."""
     sb: Optional[StealthBrowser] = _pending_login.get("browser")
     identity_name = str(_pending_login.get("identity") or "bd-bot-1")
+    is_scraper = bool(_pending_login.get("is_scraper"))
     if sb is None or sb.browser is None or sb.browser.page is None:
         raise HTTPException(status_code=400, detail="No login waiting for a code. Click Sign In again.")
 
@@ -1128,7 +1261,7 @@ async def linkedin_submit_code(payload: LinkedInVerifyCodeRequest) -> dict[str, 
                 if "/feed" in cur or "/mynetwork" in cur or (
                     has_li_at and "/login" not in cur and "/checkpoint" not in cur and "/challenge" not in cur
                 ):
-                    return await _finalize_login_cookies(sb, identity_name)
+                    return await _finalize_login_cookies(sb, identity_name, is_scraper=is_scraper)
             except Exception:
                 continue
 
@@ -1767,6 +1900,193 @@ async def trigger_watcher() -> TriggerResponse:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@app.get("/api/free-lab/state")
+async def get_free_lab_state() -> dict[str, Any]:
+    """Return current sandboxed StealthBrowser scraping test results from Redis."""
+    return load_free_lab_state()
+
+
+@app.post("/api/free-lab/run")
+async def run_free_lab(payload: FreeLabRunRequest) -> dict[str, Any]:
+    """Enqueue an isolated StealthBrowser scrape test without touching Apify or PostgreSQL."""
+    kind = "profile" if payload.action == "profile" else "search"
+    try:
+        chosen_identity, _ = pick_healthy_scraper_identity(
+            kind=kind,
+            respect_schedule=False,
+            enforce_quota=False,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    current = load_free_lab_state()
+    cur_job = current.get("job") or {}
+    if cur_job.get("status") in {"queued", "running"}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"A Free Lab test ({cur_job.get('action') or 'task'}) is already running. Wait for it to finish.",
+        )
+
+    params: dict[str, Any] = {}
+    if payload.action == "posts":
+        if not payload.query.strip():
+            raise HTTPException(status_code=400, detail="Enter a post search query (e.g. hiring react developer).")
+        params = {
+            "query": payload.query.strip(),
+            "sort_by": payload.sort_by,
+            "max_results": payload.max_results,
+            "expand_more": payload.expand_more,
+        }
+    elif payload.action == "people":
+        if not payload.query.strip():
+            raise HTTPException(status_code=400, detail="Enter people search keywords (e.g. HR Manager Mumbai).")
+        params = {
+            "keywords": payload.query.strip(),
+            "max_results": min(payload.max_results, 10),
+        }
+    elif payload.action == "profile":
+        if not payload.profile_url.strip() or "/in/" not in payload.profile_url:
+            raise HTTPException(status_code=400, detail="Enter a valid LinkedIn /in/... profile URL.")
+        params = {"profile_url": payload.profile_url.strip()}
+
+    run_id = uuid.uuid4().hex[:10]
+    from datetime import datetime, timezone
+
+    current["job"] = {
+        "run_id": run_id,
+        "action": payload.action,
+        "status": "queued",
+        "message": f"Queued free {payload.action} test (takes ~20–60s due to LinkedIn stealth pacing)...",
+        "error": "",
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "finished_at": "",
+    }
+    save_free_lab_state(current)
+    task = run_free_lab_task.delay(run_id, payload.action, params)
+    return {"status": "queued", "run_id": run_id, "task_id": str(task.id)}
+
+
+@app.post("/api/free-lab/clear")
+async def clear_free_lab() -> dict[str, str]:
+    """Clear stored sandbox test results from Redis."""
+    clear_free_lab_state()
+    return {"status": "cleared"}
+
+
+@app.post("/api/free-lab/score-post")
+async def score_free_lab_post(payload: FreeLabScoreRequest) -> dict[str, Any]:
+    """Preview B2B buyer-intent score (0-100) + company email waterfall without touching PostgreSQL."""
+    scored = await score_post_preview(
+        post_text=payload.post_text,
+        author_name=payload.author_name,
+        author_headline=payload.author_headline,
+        post_age=payload.post_age,
+        use_llm=True,
+    )
+    waterfall = await enrich_company_email_waterfall(
+        company_name=payload.company,
+        author_name=payload.author_name,
+        post_text=payload.post_text,
+        external_links=payload.external_links,
+    )
+    return {
+        "scoring": scored,
+        "email_waterfall": waterfall,
+    }
+
+
+@app.put("/api/leads/{post_id}/follow-up")
+async def update_lead_follow_up(post_id: int, payload: LeadFollowUpUpdateRequest) -> dict[str, Any]:
+    """Update human follow-up status and notes for a discovered lead."""
+    async with get_async_session() as session:
+        row = (
+            await session.execute(
+                text(
+                    "UPDATE posts SET follow_up_status = :st, follow_up_notes = :notes, updated_at = NOW() "
+                    "WHERE id = :pid RETURNING id, follow_up_status"
+                ),
+                {"st": payload.follow_up_status, "notes": payload.follow_up_notes, "pid": post_id},
+            )
+        ).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Lead post not found.")
+    return {"status": "ok", "post_id": int(row[0]), "follow_up_status": str(row[1])}
+
+
+@app.get("/api/leads/smart-queries")
+async def get_smart_search_queries(syntax: str = Query("plain", pattern="^(plain|boolean)$")) -> dict[str, Any]:
+    """Generate buying-intent queries dynamically enriched from qualified posts."""
+    async with get_async_session() as session:
+        rows = (
+            await session.execute(
+                text(
+                    "SELECT p.post_text FROM posts p "
+                    "JOIN analyses a ON a.post_id = p.id "
+                    "WHERE a.priority IN ('HOT', 'WARM') ORDER BY p.id DESC LIMIT 10"
+                )
+            )
+        ).scalars().all()
+    queries = generate_smart_search_queries(
+        qualified_posts_texts=[str(t) for t in rows],
+        include_locations=True,
+        max_queries=18,
+        syntax=syntax,
+    )
+    return {"syntax": syntax, "queries": queries}
+
+
+@app.get("/api/hr-catalogue")
+async def api_get_hr_catalogue() -> dict[str, Any]:
+    """Return configurable HR service catalogue, keyword libraries, and negative filters."""
+    return load_hr_catalogue()
+
+
+@app.put("/api/hr-catalogue")
+async def api_update_hr_catalogue(payload: HRCatalogueUpdateRequest) -> dict[str, Any]:
+    """Update HR service catalogue or keyword/negative-filter lists."""
+    updates = payload.model_dump(exclude_none=True)
+    updated = save_hr_catalogue(updates)
+    await write_audit_log_async("INFO", "api", "Updated configurable HR service catalogue / keyword rules.")
+    return updated
+
+
+@app.get("/api/scraper/config")
+async def api_get_scraper_config() -> dict[str, Any]:
+    """Return scraper provider, identity isolation, proxy guard, and quota telemetry."""
+    return get_scraper_health_snapshot()
+
+
+@app.put("/api/scraper/config")
+async def api_update_scraper_config(payload: ScraperConfigUpdateRequest) -> dict[str, Any]:
+    """Update scraper provider and Oracle Cloud safety guardrails in Redis."""
+    updates = payload.model_dump(exclude_none=True)
+    cfg = save_scraper_config(updates)
+    if "provider" in updates:
+        _upsert_env_key("SCRAPER_PROVIDER", str(cfg["provider"]))
+    if "strict_isolation" in updates:
+        _upsert_env_key("SCRAPER_STRICT_ISOLATION", "true" if cfg["strict_isolation"] else "false")
+    if "require_proxy" in updates:
+        _upsert_env_key("REQUIRE_SCRAPER_PROXY", "true" if cfg["require_proxy"] else "false")
+    if "scraper_proxy_url" in updates:
+        _upsert_env_key("SCRAPER_PROXY_URL", str(cfg["scraper_proxy_url"]))
+    if "scraper_identities" in updates:
+        _upsert_env_key("SCRAPER_IDENTITIES", ",".join(cfg["scraper_identities"]))
+    await write_audit_log_async(
+        "INFO",
+        "scraper_guard",
+        f"Updated scraper provider='{cfg['provider']}', strict_isolation={cfg['strict_isolation']}, require_proxy={cfg['require_proxy']}.",
+    )
+    return get_scraper_health_snapshot()
+
+
+@app.post("/api/scraper/unlock/{identity_name}")
+async def api_unlock_scraper_identity(identity_name: str) -> dict[str, Any]:
+    """Manually clear a 24h circuit-breaker lock or cooldown on a scraper identity."""
+    clear_scraper_lock(identity_name.strip())
+    await write_audit_log_async("INFO", "scraper_guard", f"Cleared lock/cooldown for scraper '{identity_name}'.")
+    return get_scraper_health_snapshot()
+
+
 @app.get("/api/export")
 async def export_structured_data(
     dataset: str = Query("contacts", pattern="^(contacts|leads|all)$"),
@@ -2150,8 +2470,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .btn.sm { padding: 6px 11px; font-size: 12px; border-radius: 7px; }
     .btn.warn { background: #d97706; }
     .btn.warn:hover { background: #b45309; }
-    .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
-    @media (max-width: 680px) { .stats { grid-template-columns: 1fr; } }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 16px; }
     .stat {
       background: var(--card); border: 1px solid var(--glass-border); border-radius: 14px;
       padding: 14px 18px; box-shadow: var(--glass-shadow);
@@ -2266,9 +2585,55 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     .sheet-table tbody tr:hover td.col-num { background: var(--sheet-num-hover); }
     .link { color: var(--primary); text-decoration: none; font-weight: 600; }
     .link:hover { text-decoration: underline; }
-    select.sel {
-      border: 1px solid var(--input-border); border-radius: 8px; padding: 8px 10px;
+    select, select.sel {
+      width: 100%;
+      border: 1px solid var(--input-border); border-radius: 8px; padding: 8px 11px;
       font-size: 13px; font-family: inherit; background: var(--input-bg); color: var(--text);
+      transition: border-color 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
+    }
+    select.sel { width: auto; }
+    select:focus {
+      outline: none; border-color: var(--primary); background: var(--input-focus-bg);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+    }
+    .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); border-radius: 10px; }
+    .stat { transition: transform 0.14s ease, border-color 0.14s ease; }
+    .stat:hover, .lead:hover { border-color: var(--border-strong); }
+    .header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; justify-content: flex-end; }
+    @media (max-width: 1024px) {
+      .header-inner { padding: 11px 16px; }
+      .shell { padding: 18px 16px 48px; }
+      .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (max-width: 768px) {
+      html, body { overflow-x: hidden; }
+      .header-inner { flex-direction: column; align-items: stretch; gap: 10px; padding: 10px 14px; }
+      .header-actions { justify-content: space-between; width: 100%; }
+      .nav {
+        width: 100%; flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch;
+        scrollbar-width: none; gap: 4px;
+      }
+      .nav::-webkit-scrollbar { display: none; }
+      .nav button { white-space: nowrap; flex-shrink: 0; padding: 6px 11px; font-size: 12.5px; }
+      .shell { padding: 14px 12px 44px; }
+      .section-head { flex-direction: column; align-items: stretch; }
+      .section-head > .row { width: 100%; }
+      .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .stat { padding: 12px 13px; }
+      .stat-num { font-size: 22px; }
+      .card { padding: 14px 14px; border-radius: 12px; }
+      .toolbar { flex-direction: column; align-items: stretch; }
+      .filters { overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; }
+      .chip { white-space: nowrap; flex-shrink: 0; }
+      .sheet-wrap { max-height: 58vh; }
+      .toast { left: 12px; right: 12px; bottom: 12px; max-width: none; }
+    }
+    @media (max-width: 480px) {
+      .brand p { display: none; }
+      .stats { grid-template-columns: 1fr 1fr; }
+      .grid-2, .draft-grid { grid-template-columns: 1fr !important; }
+      select.sel { width: 100%; }
+      .query-add-row input { min-width: 0; width: 100%; }
     }
   </style>
 </head>
@@ -2281,18 +2646,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="brand">
         <div class="brand-mark"><img src="/static/zodiac-logo.webp" alt="Zodiac HR Consultants" /></div>
         <div>
-          <h1>LinkedIn Lead Assistant</h1>
-          <p>Discover hiring posts, enrich decision makers, and approve outreach.</p>
+          <h1>Zodiac HR Intelligence</h1>
+          <p>Find external HR buyers, craft job posts, and approve outreach.</p>
         </div>
       </div>
-      <div class="row">
+      <div class="header-actions">
         <span id="li-badge" class="status-pill status-neutral">Checking LinkedIn...</span>
         <button id="theme-toggle" type="button" class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle dark mode">Dark Mode</button>
-        <nav class="nav">
+        <nav class="nav" aria-label="Primary sections">
           <button id="nav-leads" class="active" onclick="goTab('leads')">Leads <span id="nav-leads-cnt" class="nav-count">0</span></button>
           <button id="nav-post" onclick="goTab('post')">Post Studio <span id="nav-post-cnt" class="nav-count">0</span></button>
           <button id="nav-contacts" onclick="goTab('contacts')">Contacts <span id="nav-contacts-cnt" class="nav-count">0</span></button>
           <button id="nav-data" onclick="goTab('data')">Data Sheet</button>
+          <button id="nav-free-lab" onclick="goTab('free-lab')">Free Lab <span class="nav-count">Trial</span></button>
           <button id="nav-setup" onclick="goTab('setup')">Setup</button>
           <button id="nav-activity" onclick="goTab('activity')">Activity</button>
         </nav>
@@ -2305,8 +2671,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <section id="tab-leads">
       <div class="section-head">
         <div>
-          <h2 class="section-title">LinkedIn Post Leads</h2>
-          <p class="section-sub">Manage your LinkedIn post search phrases, review AI-scored posts, and edit replies before sending.</p>
+          <h2 class="section-title">HR Buyer Leads</h2>
+          <p class="section-sub">Qualified external organizations seeking recruitment, staffing, payroll, compliance, or training partners &mdash; scored 0&ndash;100.</p>
         </div>
         <div class="row">
           <button class="btn" onclick="findNewLeads()">Find New Leads Now</button>
@@ -2316,42 +2682,95 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="stats">
-        <div class="stat"><div id="st-ready" class="stat-num">0</div><div class="stat-lbl">Ready to Message</div></div>
-        <div class="stat"><div id="st-total" class="stat-num">0</div><div class="stat-lbl">Posts Checked</div></div>
+        <div class="stat"><div id="st-total" class="stat-num">0</div><div class="stat-lbl">Posts Discovered</div></div>
+        <div class="stat"><div id="st-ready" class="stat-num">0</div><div class="stat-lbl">Qualified (HOT + WARM)</div></div>
+        <div class="stat"><div id="st-hot" class="stat-num">0</div><div class="stat-lbl">HOT (90&ndash;100) / WARM (75&ndash;89)</div></div>
+        <div class="stat"><div id="st-review" class="stat-num">0</div><div class="stat-lbl">Needs Review (50&ndash;74)</div></div>
+        <div class="stat"><div id="st-rejected" class="stat-num">0</div><div class="stat-lbl">Rejected / Duplicates Removed</div></div>
         <div class="stat"><div id="st-sent" class="stat-num">0</div><div class="stat-lbl">Replies Sent</div></div>
+      </div>
+
+      <div id="ld-breakdown-box" class="card hidden" style="padding: 12px 16px;">
+        <div id="ld-breakdown-content" class="hint" style="margin:0;"></div>
       </div>
 
       <div class="card">
         <div class="card-header" style="margin-bottom:10px;">
           <div>
             <h2>What to Search For on LinkedIn</h2>
-            <p class="hint" style="margin-bottom:0;">Active keywords &amp; phrases used to discover hiring posts on LinkedIn.</p>
+            <p class="hint" style="margin-bottom:0;">Active buying-intent phrases used to discover external HR service buyers.</p>
           </div>
-          <button id="btn-bulk-searches" type="button" class="btn sec sm" onclick="toggleBulkSearches()">Bulk Edit</button>
+          <div class="row">
+            <button type="button" class="btn sec sm" onclick="loadSmartQueries()">Load Smart Buyer Queries</button>
+            <button id="btn-bulk-searches" type="button" class="btn sec sm" onclick="toggleBulkSearches()">Bulk Edit</button>
+          </div>
         </div>
 
         <div id="search-structured-box">
           <div id="search-chips" class="query-chips"></div>
           <div class="query-add-row">
-            <input id="search-add-input" type="text" placeholder='Add a search phrase (e.g. hiring sales executive, looking for staffing partner)' onkeydown="if(event.key==='Enter'){event.preventDefault();addSearchQuery();}" />
+            <input id="search-add-input" type="text" placeholder='Add a buying-intent phrase (e.g. staffing vendor empanelment, payroll outsourcing partner)' onkeydown="if(event.key==='Enter'){event.preventDefault();addSearchQuery();}" />
             <button type="button" class="btn sec sm" onclick="addSearchQuery()">Add Phrase</button>
           </div>
         </div>
 
         <div id="search-bulk-box" class="hidden">
           <p class="hint" style="margin-bottom:8px;">Enter one LinkedIn search phrase per line, then click Save Search Phrases.</p>
-          <textarea id="searches-input" style="min-height: 110px; margin-bottom: 10px;" placeholder="hiring voice process&#10;looking for staffing vendor"></textarea>
+          <textarea id="searches-input" style="min-height: 110px; margin-bottom: 10px;" placeholder="looking for staffing partner&#10;recruitment vendor empanelment"></textarea>
           <div class="row">
             <button type="button" class="btn sm" onclick="saveSearches()">Save Search Phrases</button>
           </div>
         </div>
       </div>
 
-      <div class="toolbar" style="margin-bottom: 12px;">
+      <div class="toolbar" style="margin-bottom: 10px; gap: 10px;">
         <div class="filters">
-          <button id="f-ready" class="chip active" onclick="setFilter('ready')">Ready to Message</button>
-          <button id="f-all" class="chip" onclick="setFilter('all')">All Checked Posts</button>
+          <button id="f-ready" class="chip active" onclick="setFilter('ready')">HOT &amp; WARM Leads</button>
+          <button id="f-review" class="chip" onclick="setFilter('review')">Review Queue (50&ndash;74)</button>
           <button id="f-sent" class="chip" onclick="setFilter('sent')">Sent</button>
+          <button id="f-rejected" class="chip" onclick="setFilter('rejected')">Rejected</button>
+          <button id="f-all" class="chip" onclick="setFilter('all')">All Discovered</button>
+        </div>
+        <div class="row">
+          <button type="button" class="btn sec sm" onclick="document.getElementById('ld-breakdown-box').classList.toggle('hidden')">Analytics Breakdown</button>
+          <button type="button" class="btn sec sm" onclick="downloadExport('csv', 'leads')">CSV</button>
+          <button type="button" class="btn sec sm" onclick="downloadExport('xlsx', 'leads')">Excel</button>
+        </div>
+      </div>
+
+      <div class="card" style="padding: 12px 14px; margin-bottom: 12px;">
+        <div class="row" style="gap: 8px;">
+          <input id="lf-search" type="search" placeholder="Filter company, location, keyword..." oninput="if(state) renderLeads(state.leads || [], true)" style="flex:1; min-width: 180px;" />
+          <select id="lf-category" class="sel" onchange="if(state) renderLeads(state.leads || [], true)">
+            <option value="">All HR Categories</option>
+            <option value="recruitment_staffing">Recruitment &amp; Staffing</option>
+            <option value="vendor_empanelment">Vendor Empanelment</option>
+            <option value="rpo_workforce">RPO / Workforce</option>
+            <option value="payroll_eor_peo">Payroll / EOR / PEO</option>
+            <option value="compliance_bgv">Compliance / BGV</option>
+            <option value="hr_consulting_ops">HR Consulting / Ops</option>
+            <option value="training_development">Training &amp; Development</option>
+          </select>
+          <select id="lf-freshness" class="sel" onchange="if(state) renderLeads(state.leads || [], true)">
+            <option value="">Any Freshness</option>
+            <option value="1">Last 24 Hours</option>
+            <option value="3">Last 3 Days</option>
+            <option value="7">Last 7 Days</option>
+            <option value="15">Last 15 Days</option>
+            <option value="30">Last 30 Days</option>
+          </select>
+          <select id="lf-urgency" class="sel" onchange="if(state) renderLeads(state.leads || [], true)">
+            <option value="">Any Urgency</option>
+            <option value="immediate">Immediate</option>
+            <option value="active">Active</option>
+            <option value="exploratory">Exploratory</option>
+          </select>
+          <select id="lf-min-score" class="sel" onchange="if(state) renderLeads(state.leads || [], true)">
+            <option value="0">Any Score</option>
+            <option value="90">HOT (90+)</option>
+            <option value="75">WARM+ (75+)</option>
+            <option value="50">REVIEW+ (50+)</option>
+          </select>
         </div>
       </div>
 
@@ -2557,6 +2976,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           </div>
           <div id="li-profile-detail" class="hint" style="margin: 0 0 10px;"></div>
           <div id="reconnect-box" class="hidden" style="padding-top: 12px; border-top: 1px solid var(--border);">
+            <div style="margin-bottom: 10px;">
+              <label for="li-role-select">Account Role (Keep Outreach &amp; Scraping Separate)</label>
+              <select id="li-role-select" onchange="onLinkedInRoleChange()">
+                <option value="outreach">Main Outreach &amp; Posting Account (bd-bot-1)</option>
+                <option value="scraper">Dedicated Burner Scraper Account (scraper-bot-1) — Safe Isolation</option>
+              </select>
+            </div>
             <div id="pw-login-box">
               <div class="grid-2">
                 <div>
@@ -2755,6 +3181,194 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div id="activity-list"></div>
       </div>
     </section>
+
+    <!-- TAB 6: FREE SCRAPER LAB (Isolated StealthBrowser Testing — Apify Untouched) -->
+    <section id="tab-free-lab" class="hidden">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Free Scraper Lab <span class="status-pill status-warn" style="vertical-align:middle; margin-left:6px;">Trial Sandbox</span></h2>
+          <p class="section-sub">Optional trial of zero-API StealthBrowser search &amp; scoring. Your main Apify workflow remains safe &amp; active; trial results stay in temporary Redis memory only.</p>
+        </div>
+        <div class="row">
+          <span id="fl-job-badge" class="status-pill status-neutral">Idle</span>
+          <button class="btn sec sm" onclick="loadFreeLabState()">Refresh</button>
+          <button class="btn sec sm" onclick="clearFreeLab()">Clear Results</button>
+        </div>
+      </div>
+
+      <div id="fl-status-banner" class="card hidden" style="padding: 12px 16px;">
+        <div id="fl-status-text" style="font-size: 13px; font-weight: 600;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header" style="margin-bottom:10px;">
+          <div>
+            <h2>Discovery Engine &amp; Safety Mode</h2>
+            <p class="hint" style="margin-bottom:0;">Recommended production default: <strong>Apify</strong> (zero scraping risk). Safe trial limits: <code>3/hr</code>, <code>8/day</code>, <code>9 AM&ndash;9 PM IST</code>.</p>
+          </div>
+          <span id="sg-oci-badge" class="status-pill status-neutral">Checking...</span>
+        </div>
+        <div class="row" style="gap:10px; justify-content:space-between;">
+          <div class="row" style="flex:1; min-width:260px;">
+            <select id="sg-provider" style="max-width:420px; margin:0;" onchange="saveScraperGuard()">
+              <option value="apify">Apify Only (Current Default — Zero Scraping Risk)</option>
+              <option value="hybrid">Hybrid (Free Stealth Posts + Apify Contacts)</option>
+              <option value="stealth">100% Free Stealth (Posts + People + Company Email)</option>
+            </select>
+            <button type="button" class="btn sec sm" onclick="goTab('setup'); document.getElementById('reconnect-box').classList.remove('hidden'); document.getElementById('li-role-select').value='scraper'; onLinkedInRoleChange();">Connect Burner Scraper</button>
+          </div>
+          <div class="row">
+            <span id="sg-ist-clock" class="hint" style="margin:0;"></span>
+            <button id="btn-sg-adv" type="button" class="btn sec sm" onclick="toggleAdvancedGuard()">Advanced OCI Settings &#9662;</button>
+          </div>
+        </div>
+
+        <div id="sg-advanced-box" class="hidden" style="margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
+          <div class="grid-2">
+            <div>
+              <label for="sg-identities">Burner Scraper Labels (comma-separated)</label>
+              <input id="sg-identities" placeholder="scraper-bot-1, scraper-bot-2" />
+            </div>
+            <div>
+              <label for="sg-proxy">Scraper Proxy URL (Tailscale Home or Residential Proxy)</label>
+              <input id="sg-proxy" type="text" placeholder="http://user:pass@host:port or http://tailscale-home:8888" />
+            </div>
+            <div class="grid-2">
+              <div>
+                <label for="sg-hour-cap">Searches / Hour / Bot</label>
+                <input id="sg-hour-cap" type="number" min="1" max="20" value="3" />
+              </div>
+              <div>
+                <label for="sg-day-cap">Searches / Day / Bot</label>
+                <input id="sg-day-cap" type="number" min="1" max="50" value="8" />
+              </div>
+            </div>
+            <div class="grid-2">
+              <div>
+                <label for="sg-start-hr">Active Start (IST Hour)</label>
+                <input id="sg-start-hr" type="number" min="0" max="23" value="9" />
+              </div>
+              <div>
+                <label for="sg-end-hr">Active End (IST Hour)</label>
+                <input id="sg-end-hr" type="number" min="1" max="24" value="21" />
+              </div>
+            </div>
+          </div>
+          <div class="row" style="margin-top:10px; gap:16px;">
+            <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer; font-size:12.5px;">
+              <input id="sg-strict-iso" type="checkbox" style="width:auto;" />
+              <span><strong>Strict Isolation:</strong> Never scrape with main <code>bd-bot-1</code> outreach account</span>
+            </label>
+            <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer; font-size:12.5px;">
+              <input id="sg-req-proxy" type="checkbox" style="width:auto;" />
+              <span><strong>OCI Cloud Guard:</strong> Block scraping if proxy URL is empty</span>
+            </label>
+            <button type="button" class="btn sm" onclick="saveScraperGuard()">Save Advanced Settings</button>
+          </div>
+          <div id="sg-health-table" style="margin-top: 12px;"></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>1. Free Post Search</h2>
+              <p class="hint" style="margin-bottom:0;">Replaces Apify <code>memo23~linkedin-posts-scraper</code></p>
+            </div>
+            <span class="status-pill status-ok">$0 / run</span>
+          </div>
+          <label>Search Phrase / Keywords</label>
+          <input id="fl-post-query" placeholder="e.g. hiring react developer, looking for staffing vendor" value="hiring react developer" />
+          <div id="fl-quick-queries" class="query-chips" style="margin-top:8px;"></div>
+          <div class="grid-2" style="margin-top:10px;">
+            <div>
+              <label>Sort Order</label>
+              <select id="fl-post-sort">
+                <option value="date_posted" selected>Latest (date_posted)</option>
+                <option value="relevance">Top Match (relevance)</option>
+              </select>
+            </div>
+            <div>
+              <label>Max Posts (1&ndash;15)</label>
+              <input id="fl-post-limit" type="number" min="1" max="15" value="5" />
+            </div>
+          </div>
+          <label class="row" style="margin-top:10px; font-size:12.5px; cursor:pointer;">
+            <input id="fl-post-expand" type="checkbox" checked style="width:auto;" /> Expand &ldquo;&hellip; more&rdquo; text on cards
+          </label>
+          <div class="row" style="margin-top:12px;">
+            <button id="fl-btn-posts" class="btn" onclick="runFreeLab('posts')">Run Free Post Search</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>2. Free People Search</h2>
+              <p class="hint" style="margin-bottom:0;">Tests replacing Apify B2B People Finder (LinkedIn network visibility applies)</p>
+            </div>
+            <span class="status-pill status-ok">$0 / run</span>
+          </div>
+          <label>Title / Role / City Keywords</label>
+          <input id="fl-people-query" placeholder="e.g. HR Manager Mumbai, Talent Acquisition Lead" value="HR Manager Mumbai" />
+          <div style="margin-top:10px;">
+            <label>Max People (1&ndash;10)</label>
+            <input id="fl-people-limit" type="number" min="1" max="10" value="5" />
+          </div>
+          <div class="row" style="margin-top:12px;">
+            <button id="fl-btn-people" class="btn" onclick="runFreeLab('people')">Run Free People Search</button>
+          </div>
+
+          <hr style="border:0; border-top:1px solid var(--border); margin:16px 0;" />
+
+          <div class="card-header" style="margin-bottom:8px;">
+            <div>
+              <h2>3. Free Profile Enrichment</h2>
+              <p class="hint" style="margin-bottom:0;">Replaces Apify <code>dev_fusion~Linkedin-Profile-Scraper</code></p>
+            </div>
+          </div>
+          <label>LinkedIn Profile URL (<code>/in/...</code>)</label>
+          <input id="fl-profile-url" placeholder="https://www.linkedin.com/in/..." />
+          <div class="row" style="margin-top:10px;">
+            <button id="fl-btn-profile" class="btn sec" onclick="runFreeLab('profile')">Enrich Single Profile</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Posts Search Results <span id="fl-posts-meta" class="hint" style="font-weight:500;"></span></h2>
+          </div>
+          <button class="btn sec sm" onclick="toggleFreeLabRaw('posts')">Toggle Raw JSON</button>
+        </div>
+        <div id="fl-posts-results"><div class="empty">No Free Post Search run yet. Click <strong>Run Free Post Search</strong> above to test live LinkedIn extraction.</div></div>
+        <pre id="fl-posts-raw" class="hidden" style="margin-top:12px; padding:12px; border-radius:8px; background:var(--soft); font-size:11.5px; overflow:auto; max-height:320px;"></pre>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>People Search Results <span id="fl-people-meta" class="hint" style="font-weight:500;"></span></h2>
+          </div>
+          <button class="btn sec sm" onclick="toggleFreeLabRaw('people')">Toggle Raw JSON</button>
+        </div>
+        <div id="fl-people-results"><div class="empty">No Free People Search run yet. Click <strong>Run Free People Search</strong> above to compare results &amp; check how many profiles are open vs masked.</div></div>
+        <pre id="fl-people-raw" class="hidden" style="margin-top:12px; padding:12px; border-radius:8px; background:var(--soft); font-size:11.5px; overflow:auto; max-height:320px;"></pre>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Profile Enrichment Result <span id="fl-profile-meta" class="hint" style="font-weight:500;"></span></h2>
+          </div>
+          <button class="btn sec sm" onclick="toggleFreeLabRaw('profile')">Toggle Raw JSON</button>
+        </div>
+        <div id="fl-profile-results"><div class="empty">No profile enriched yet. Paste any <code>/in/...</code> URL or click <strong>Enrich</strong> on any Post or People card above.</div></div>
+        <pre id="fl-profile-raw" class="hidden" style="margin-top:12px; padding:12px; border-radius:8px; background:var(--soft); font-size:11.5px; overflow:auto; max-height:320px;"></pre>
+      </div>
+    </section>
   </div>
 
   <div id="toast" class="toast hidden"></div>
@@ -2789,18 +3403,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       activeTab = tab;
       document.querySelector('.shell').classList.toggle('wide', tab === 'data');
       document.getElementById('header-inner').classList.toggle('wide', tab === 'data');
-      ['leads', 'post', 'contacts', 'data', 'setup', 'activity'].forEach(t => {
+      ['leads', 'post', 'contacts', 'data', 'free-lab', 'setup', 'activity'].forEach(t => {
         document.getElementById('nav-' + t).className = (t === tab ? 'active' : '');
         document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
       });
       if (tab === 'data') renderDataSheet();
+      if (tab === 'free-lab') { renderFreeLabQuickQueries(); loadFreeLabState(); loadScraperGuard(); }
       if (tab === 'setup') { refreshWaBot(); refreshChatGPTStatus(); }
     }
 
     function setFilter(f) {
       leadFilter = f;
-      ['ready', 'all', 'sent'].forEach(k => {
-        document.getElementById('f-' + k).className = 'chip ' + (k === f ? 'active' : '');
+      ['ready', 'review', 'sent', 'rejected', 'all'].forEach(k => {
+        const el = document.getElementById('f-' + k);
+        if (el) el.className = 'chip ' + (k === f ? 'active' : '');
       });
       if (state) renderLeads(state.leads || [], true);
     }
@@ -2813,20 +3429,33 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('cookie-login-box').classList.toggle('hidden');
     }
 
+    function onLinkedInRoleChange() {
+      const roleEl = document.getElementById('li-role-select');
+      const idEl = document.getElementById('li-identity');
+      if (!roleEl || !idEl) return;
+      if (roleEl.value === 'scraper') {
+        idEl.value = 'scraper-bot-1';
+      } else {
+        idEl.value = (state && state.flags && state.flags.identity_name) ? state.flags.identity_name : 'bd-bot-1';
+      }
+    }
+
     async function loginWithPassword() {
       const email = document.getElementById('li-email').value.trim();
       const password = document.getElementById('li-pass').value;
-      const identity_name = document.getElementById('li-identity').value.trim() || 'bd-bot-1';
+      const roleEl = document.getElementById('li-role-select');
+      const is_scraper = Boolean(roleEl && roleEl.value === 'scraper');
+      const identity_name = document.getElementById('li-identity').value.trim() || (is_scraper ? 'scraper-bot-1' : 'bd-bot-1');
       const msg = document.getElementById('verify-msg');
       if (!email || !password) {
         notify('Enter your LinkedIn email and password.');
         return;
       }
-      msg.textContent = 'Signing into LinkedIn...';
+      msg.textContent = is_scraper ? `Signing into burner scraper (${identity_name})...` : 'Signing into LinkedIn...';
       try {
         const res = await api('/api/linkedin/login', {
           method: 'POST',
-          body: JSON.stringify({ identity_name, email, password }),
+          body: JSON.stringify({ identity_name, email, password, is_scraper }),
         });
         document.getElementById('li-pass').value = '';
         if (res.status === 'connected') {
@@ -2872,13 +3501,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    function statusBadge(st, score) {
-      if (st === 'qualified') return `<span class="status-pill status-ok">Ready to Message${score ? ` (${score}/10)` : ''}</span>`;
-      if (st === 'actioned') return `<span class="status-pill status-ok">Sent</span>`;
+    function statusBadge(st, score, priority) {
+      const sc = score !== null && score !== undefined ? ` (${score}/100)` : '';
+      if (priority === 'HOT') return `<span class="status-pill status-ok">HOT${sc}</span>`;
+      if (priority === 'WARM' || st === 'qualified') return `<span class="status-pill status-ok">${priority || 'WARM'}${sc}</span>`;
+      if (priority === 'REVIEW' || st === 'review') return `<span class="status-pill status-warn">REVIEW${sc}</span>`;
+      if (st === 'actioned') return `<span class="status-pill status-ok">Sent${sc}</span>`;
       if (st === 'new') return `<span class="status-pill status-warn">Checking...</span>`;
-      if (st === 'low_score') return `<span class="status-pill status-neutral">Low Fit</span>`;
-      if (st === 'ignored') return `<span class="status-pill status-neutral">Not a Lead</span>`;
-      return `<span class="status-pill status-neutral">${esc(st)}</span>`;
+      if (st === 'duplicate') return `<span class="status-pill status-neutral">Duplicate</span>`;
+      return `<span class="status-pill status-neutral">${esc(priority || 'REJECT')}${sc}</span>`;
     }
 
     async function refreshState() {
@@ -2950,12 +3581,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if (connectBox) connectBox.checked = Boolean(s.flags.enable_linkedin_connect);
 
         const leads = s.leads || [];
-        const readyCount = leads.filter(l => l.status === 'qualified').length;
+        const lm = s.lead_metrics || {};
+        const readyCount = lm.qualified_leads ?? leads.filter(l => l.status === 'qualified').length;
         const postDrafts = s.post_drafts || [];
         const pendingPostCount = postDrafts.filter(d => d.status === 'awaiting_approval').length;
         document.getElementById('st-ready').textContent = readyCount;
-        document.getElementById('st-total').textContent = leads.length;
+        document.getElementById('st-total').textContent = lm.total_discovered ?? leads.length;
+        const stHot = document.getElementById('st-hot');
+        if (stHot) stHot.textContent = `${lm.hot_leads || 0} / ${lm.warm_leads || 0}`;
+        const stRev = document.getElementById('st-review');
+        if (stRev) stRev.textContent = lm.review_leads || 0;
+        const stRej = document.getElementById('st-rejected');
+        if (stRej) stRej.textContent = `${lm.rejected_posts || 0} / ${lm.duplicates_removed || 0}`;
         document.getElementById('st-sent').textContent = leads.filter(l => l.status === 'actioned').length;
+        const bdEl = document.getElementById('ld-breakdown-content');
+        if (bdEl) {
+          const fmtMap = obj => Object.entries(obj || {}).map(([k, v]) => `<code>${esc(k)}</code>: ${v}`).join(' · ') || 'None yet';
+          bdEl.innerHTML =
+            `<div><strong>By HR Category:</strong> ${fmtMap(lm.by_category)}</div>` +
+            `<div style="margin-top:4px;"><strong>By Location:</strong> ${fmtMap(lm.by_location)}</div>` +
+            `<div style="margin-top:4px;"><strong>By Industry:</strong> ${fmtMap(lm.by_industry)}</div>` +
+            `<div style="margin-top:4px;"><strong>By Date:</strong> ${fmtMap(lm.by_date)}</div>`;
+        }
         document.getElementById('nav-leads-cnt').textContent = readyCount;
         const navPostCnt = document.getElementById('nav-post-cnt');
         if (navPostCnt) navPostCnt.textContent = pendingPostCount;
@@ -3049,38 +3696,93 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (cntEl) cntEl.textContent = `${dmText.length}/400`;
     }
 
+    async function loadSmartQueries() {
+      try {
+        const res = await api('/api/leads/smart-queries?syntax=plain');
+        const smart = res.queries || [];
+        const existing = (state && Array.isArray(state.searches)) ? [...state.searches] : [];
+        const merged = Array.from(new Set([...existing, ...smart]));
+        await persistSearchQueries(merged, `Loaded ${merged.length} smart buying-intent queries.`);
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function updateLeadFollowUp(postId, statusVal) {
+      try {
+        await api(`/api/leads/${postId}/follow-up`, {
+          method: 'PUT',
+          body: JSON.stringify({ follow_up_status: statusVal }),
+        });
+        notify(`Updated Lead #${postId} status to ${statusVal}.`);
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
     function renderLeads(leads, force = false) {
       const box = document.getElementById('leads-list');
       if (!force && box && document.activeElement && box.contains(document.activeElement)) {
         return;
       }
-      let list = leads;
-      if (leadFilter === 'ready') list = leads.filter(l => l.status === 'qualified');
-      if (leadFilter === 'sent') list = leads.filter(l => l.status === 'actioned');
+      const qSearch = (document.getElementById('lf-search')?.value || '').trim().toLowerCase();
+      const qCat = document.getElementById('lf-category')?.value || '';
+      const qFresh = parseInt(document.getElementById('lf-freshness')?.value || '0', 10);
+      const qUrg = document.getElementById('lf-urgency')?.value || '';
+      const qMin = parseInt(document.getElementById('lf-min-score')?.value || '0', 10);
+      const nowMs = Date.now();
+
+      let list = leads.filter(l => !l.is_duplicate && l.status !== 'duplicate');
+      if (leadFilter === 'ready') list = list.filter(l => l.status === 'qualified' || l.priority === 'HOT' || l.priority === 'WARM');
+      else if (leadFilter === 'review') list = list.filter(l => l.status === 'review' || l.priority === 'REVIEW');
+      else if (leadFilter === 'sent') list = list.filter(l => l.status === 'actioned');
+      else if (leadFilter === 'rejected') list = list.filter(l => l.status === 'ignored' || l.status === 'low_score' || l.priority === 'REJECT');
+
+      list = list.filter(l => {
+        if (qCat && (l.service_category || '') !== qCat) return false;
+        if (qUrg && (l.urgency || '') !== qUrg) return false;
+        if (qMin && Number(l.lead_score || 0) < qMin) return false;
+        if (qFresh > 0) {
+          const dt = new Date(l.post_published_at || l.detected_at || 0).getTime();
+          if (!dt || (nowMs - dt) > qFresh * 86400 * 1000) return false;
+        }
+        if (qSearch) {
+          const hay = [l.author_name, l.company, l.industry, l.location, l.required_service, l.evidence_quote, l.post_text].join(' ').toLowerCase();
+          if (!hay.includes(qSearch)) return false;
+        }
+        return true;
+      });
 
       if (!list.length) {
         const msg = leadFilter === 'ready'
-          ? 'No ready leads right now. Click <strong>Find New Leads Now</strong> above or switch to <strong>All Checked Posts</strong>.'
-          : 'Nothing here yet. Click <strong>Find New Leads Now</strong> to search LinkedIn.';
+          ? 'No HOT or WARM buyer leads match the active filters right now.'
+          : 'Nothing matches these filters yet.';
         box.innerHTML = `<div class="empty">${msg}</div>`;
         return;
       }
 
       box.innerHTML = list.map(l => {
-        const shortText = (l.post_text || '').length > 260 ? l.post_text.slice(0, 260) + '...' : (l.post_text || '');
+        const shortText = (l.post_text || '').length > 280 ? l.post_text.slice(0, 280) + '...' : (l.post_text || '');
         const edit = draftEdits[l.id];
         const commentVal = (edit && edit.dirty) ? edit.comment : (l.drafted_comment || '');
         const dmVal = (edit && edit.dirty) ? edit.dm : (l.drafted_dm || '');
-        const showDraftBox = l.status === 'qualified' || Boolean(commentVal || dmVal);
+        const showDraftBox = l.status === 'qualified' || l.status === 'review' || Boolean(commentVal || dmVal);
+        const fu = l.follow_up_status || 'new';
         return `
           <div class="lead">
             <div class="lead-head">
               <div>
-                <div class="lead-name">${esc(l.author_name || 'LinkedIn User')}</div>
-                <div class="lead-role">${esc(l.author_headline || '')}</div>
+                <div class="lead-name">${esc(l.author_name || 'LinkedIn User')} ${l.company ? `&middot; <span style="color:var(--primary);">${esc(l.company)}</span>` : ''}</div>
+                <div class="lead-role">${esc(l.author_headline || '')}${l.location ? ` &middot; ${esc(l.location)}` : ''}${l.post_published_at ? ` &middot; ${esc(l.post_published_at.slice(0, 10))}` : ''}</div>
               </div>
-              ${statusBadge(l.status, l.lead_score)}
+              <div class="row">
+                ${l.service_category && l.service_category !== 'noise' ? `<span class="status-pill status-neutral">${esc(l.service_category)}</span>` : ''}
+                ${statusBadge(l.status, l.lead_score, l.priority)}
+              </div>
             </div>
+            ${(l.evidence_quote || l.reason) ? `
+              <div style="margin-bottom:8px; padding:8px 10px; border-radius:8px; background:var(--soft); border:1px solid var(--border); font-size:12.5px;">
+                <div><strong>Buyer Intent:</strong> <code>${esc(l.buyer_intent || '—')}</code> &middot; <strong>Need:</strong> ${esc(l.required_service || l.role || '—')}${l.urgency && l.urgency !== 'not_specified' ? ` &middot; <strong>Urgency:</strong> ${esc(l.urgency)}` : ''}${l.contact_info ? ` &middot; <strong>Contact:</strong> <code>${esc(l.contact_info)}</code>` : ''}</div>
+                ${l.evidence_quote ? `<div style="margin-top:4px; color:var(--text-secondary);"><strong>Evidence:</strong> &ldquo;${esc(l.evidence_quote)}&rdquo;</div>` : ''}
+                ${l.reason ? `<div class="hint" style="margin:3px 0 0;">${esc(l.reason)}</div>` : ''}
+              </div>
+            ` : ''}
             <div class="lead-body">${esc(shortText)}</div>
             ${showDraftBox ? `
               <div class="draft-box">
@@ -3104,10 +3806,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 </div>
               </div>
             ` : ''}
-            <div class="row">
-              ${l.post_url ? `<a class="btn sec sm" href="${esc(l.post_url)}" target="_blank">Open Post</a>` : ''}
-              ${l.status === 'qualified' ? `<button class="btn sm" onclick="sendReply(${l.id})">Approve &amp; Send on LinkedIn</button>` : ''}
-              ${l.status !== 'qualified' ? `<button class="btn sec sm" onclick="recheck(${l.id})">Re-check</button>` : ''}
+            <div class="row" style="justify-content:space-between;">
+              <div class="row">
+                ${l.post_url ? `<a class="btn sec sm" href="${esc(l.post_url)}" target="_blank">Open Post</a>` : ''}
+                ${l.status === 'qualified' ? `<button class="btn sm" onclick="sendReply(${l.id})">Approve &amp; Send on LinkedIn</button>` : ''}
+                ${l.status !== 'qualified' ? `<button class="btn sec sm" onclick="recheck(${l.id})">Re-check</button>` : ''}
+              </div>
+              <div class="row">
+                <span class="hint" style="margin:0; font-size:11.5px;">Follow-up:</span>
+                <select class="sel" style="padding:4px 8px; font-size:12px;" onchange="updateLeadFollowUp(${l.id}, this.value)">
+                  ${['new', 'reviewing', 'approved', 'contacted', 'replied', 'closed', 'rejected'].map(opt => `<option value="${opt}" ${fu === opt ? 'selected' : ''}>${opt}</option>`).join('')}
+                </select>
+              </div>
             </div>
           </div>
         `;
@@ -3194,11 +3904,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     async function saveLinkedIn() {
       const identity_name = document.getElementById('li-identity').value.trim();
       const li_at = document.getElementById('li-at-input').value.trim();
+      const roleEl = document.getElementById('li-role-select');
+      const is_scraper = Boolean(roleEl && roleEl.value === 'scraper');
       try {
-        await api('/api/linkedin/connect', { method: 'POST', body: JSON.stringify({ identity_name, li_at }) });
+        await api('/api/linkedin/connect', { method: 'POST', body: JSON.stringify({ identity_name, li_at, is_scraper }) });
         document.getElementById('li-at-input').value = '';
-        notify('LinkedIn cookie saved. Testing connection...');
-        await verifyLinkedIn();
+        if (is_scraper) {
+          notify(`Saved scraper cookie under ${identity_name}. Main outreach account untouched!`);
+          await loadScraperGuard();
+        } else {
+          notify('LinkedIn cookie saved. Testing connection...');
+          await verifyLinkedIn();
+        }
       } catch (e) { notify('Could not save: ' + e.message); }
     }
 
@@ -4006,12 +4723,341 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       } catch (e) { notify('Error: ' + e.message); }
     }
 
+    let freeLabState = null;
+
+    function renderFreeLabQuickQueries() {
+      const box = document.getElementById('fl-quick-queries');
+      if (!box) return;
+      const queries = (state && Array.isArray(state.searches)) ? state.searches : [];
+      if (!queries.length) { box.innerHTML = ''; return; }
+      box.innerHTML = queries.slice(0, 6).map(q => `
+        <button type="button" class="chip" style="padding:4px 10px; font-size:11.5px;" onclick="document.getElementById('fl-post-query').value=${esc(JSON.stringify(q))}">${esc(q)}</button>
+      `).join('');
+    }
+
+    function toggleFreeLabRaw(kind) {
+      const pre = document.getElementById(`fl-${kind}-raw`);
+      if (pre) pre.classList.toggle('hidden');
+    }
+
+    function enrichFromFreeLab(url) {
+      const inp = document.getElementById('fl-profile-url');
+      if (inp) inp.value = url || '';
+      runFreeLab('profile');
+    }
+
+    async function runFreeLab(action) {
+      const body = { action };
+      if (action === 'posts') {
+        body.query = (document.getElementById('fl-post-query').value || '').trim();
+        body.sort_by = document.getElementById('fl-post-sort').value || 'date_posted';
+        body.max_results = parseInt(document.getElementById('fl-post-limit').value || '5', 10);
+        body.expand_more = Boolean(document.getElementById('fl-post-expand').checked);
+      } else if (action === 'people') {
+        body.query = (document.getElementById('fl-people-query').value || '').trim();
+        body.max_results = parseInt(document.getElementById('fl-people-limit').value || '5', 10);
+      } else if (action === 'profile') {
+        body.profile_url = (document.getElementById('fl-profile-url').value || '').trim();
+      }
+      try {
+        await api('/api/free-lab/run', { method: 'POST', body: JSON.stringify(body) });
+        notify(`Started free ${action} test! Checking LinkedIn safely (~20–60s)...`);
+        await loadFreeLabState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function clearFreeLab() {
+      try {
+        await api('/api/free-lab/clear', { method: 'POST' });
+        notify('Cleared Free Lab results.');
+        await loadFreeLabState();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function loadFreeLabState() {
+      try {
+        freeLabState = await api('/api/free-lab/state');
+        renderFreeLab(freeLabState);
+        await loadScraperGuard();
+      } catch (e) {
+        notify('Could not load Free Lab: ' + e.message);
+      }
+    }
+
+    function toggleAdvancedGuard() {
+      const box = document.getElementById('sg-advanced-box');
+      const btn = document.getElementById('btn-sg-adv');
+      if (!box || !btn) return;
+      const hidden = box.classList.toggle('hidden');
+      btn.innerHTML = hidden ? 'Advanced OCI Settings &#9662;' : 'Hide OCI Settings &#9652;';
+    }
+
+    async function loadScraperGuard() {
+      try {
+        const snap = await api('/api/scraper/config');
+        const cfg = snap.config || {};
+        if (document.getElementById('sg-provider')) document.getElementById('sg-provider').value = cfg.provider || 'apify';
+        if (document.getElementById('sg-identities') && document.activeElement !== document.getElementById('sg-identities')) {
+          document.getElementById('sg-identities').value = (cfg.scraper_identities || []).join(', ');
+        }
+        if (document.getElementById('sg-proxy') && document.activeElement !== document.getElementById('sg-proxy')) {
+          document.getElementById('sg-proxy').value = cfg.scraper_proxy_url || '';
+        }
+        if (document.getElementById('sg-hour-cap')) document.getElementById('sg-hour-cap').value = cfg.max_searches_per_hour || 3;
+        if (document.getElementById('sg-day-cap')) document.getElementById('sg-day-cap').value = cfg.max_searches_per_day || 8;
+        if (document.getElementById('sg-start-hr')) document.getElementById('sg-start-hr').value = cfg.active_start_hour_ist ?? 9;
+        if (document.getElementById('sg-end-hr')) document.getElementById('sg-end-hr').value = cfg.active_end_hour_ist ?? 21;
+        if (document.getElementById('sg-strict-iso')) document.getElementById('sg-strict-iso').checked = Boolean(cfg.strict_isolation);
+        if (document.getElementById('sg-req-proxy')) document.getElementById('sg-req-proxy').checked = Boolean(cfg.require_proxy);
+
+        const badge = document.getElementById('sg-oci-badge');
+        if (badge) {
+          if (snap.oci_ready) { badge.textContent = 'OCI Ready (Burner + Proxy + Isolated)'; badge.className = 'status-pill status-ok'; }
+          else if (snap.has_connected_burner) { badge.textContent = 'Mac Safe (Add Proxy for Cloud OCI)'; badge.className = 'status-pill status-warn'; }
+          else { badge.textContent = 'Test Mode (No Burner Connected Yet)'; badge.className = 'status-pill status-neutral'; }
+        }
+        const clk = document.getElementById('sg-ist-clock');
+        if (clk) {
+          clk.textContent = `${snap.ist_time || ''} · ${snap.within_active_hours_ist ? 'Active IST window' : 'Sleeping (Outside IST window)'}`;
+        }
+
+        const tbl = document.getElementById('sg-health-table');
+        if (tbl) {
+          const rows = snap.identities || [];
+          tbl.innerHTML = '<div class="table-wrap"><table class="ds-table"><thead><tr><th>Identity</th><th>Role</th><th>Cookies</th><th>1h / 24h Searches</th><th>Profiles Today</th><th>Status</th></tr></thead><tbody>' +
+            rows.map(r => `
+              <tr>
+                <td><code>${esc(r.identity)}</code></td>
+                <td>${r.role === 'outreach' ? '<span class="status-pill status-neutral">Outreach Only</span>' : '<span class="status-pill status-ok">Burner Scraper</span>'}</td>
+                <td>${r.cookies_present ? 'Saved' : '<span style="color:var(--muted);">Missing</span>'}</td>
+                <td>${r.searches_1h}/${cfg.max_searches_per_hour} · ${r.searches_24h}/${cfg.max_searches_per_day}</td>
+                <td>${r.profiles_24h}/${cfg.max_profiles_per_day}</td>
+                <td>${r.locked
+                  ? `<span class="status-pill status-err">Locked</span> <button class="btn sec sm" onclick="unlockScraper('${esc(r.identity)}')">Unlock</button>`
+                  : (r.cooldown_sec > 0 ? `<span class="status-pill status-warn">Cooldown ${r.cooldown_sec}s</span>` : '<span class="status-pill status-ok">Healthy</span>')}</td>
+              </tr>
+            `).join('') + '</tbody></table></div>';
+        }
+      } catch (e) { /* non-fatal */ }
+    }
+
+    async function saveScraperGuard() {
+      try {
+        await api('/api/scraper/config', {
+          method: 'PUT',
+          body: JSON.stringify({
+            provider: document.getElementById('sg-provider').value,
+            scraper_identities: document.getElementById('sg-identities').value,
+            scraper_proxy_url: document.getElementById('sg-proxy').value.trim(),
+            max_searches_per_hour: parseInt(document.getElementById('sg-hour-cap').value || '3', 10),
+            max_searches_per_day: parseInt(document.getElementById('sg-day-cap').value || '8', 10),
+            active_start_hour_ist: parseInt(document.getElementById('sg-start-hr').value || '9', 10),
+            active_end_hour_ist: parseInt(document.getElementById('sg-end-hr').value || '21', 10),
+            strict_isolation: Boolean(document.getElementById('sg-strict-iso').checked),
+            require_proxy: Boolean(document.getElementById('sg-req-proxy').checked),
+          }),
+        });
+        notify('Saved Scraper Engine & OCI safety settings.');
+        await loadScraperGuard();
+      } catch (e) { notify('Error saving settings: ' + e.message); }
+    }
+
+    async function unlockScraper(identity) {
+      try {
+        await api(`/api/scraper/unlock/${encodeURIComponent(identity)}`, { method: 'POST' });
+        notify(`Unlocked ${identity}.`);
+        await loadScraperGuard();
+      } catch (e) { notify('Error: ' + e.message); }
+    }
+
+    async function testScoreFreeLabPost(idx) {
+      const items = (freeLabState && freeLabState.posts_result && freeLabState.posts_result.items) || [];
+      const it = items[idx];
+      const box = document.getElementById(`fl-score-box-${idx}`);
+      if (!it || !box) return;
+      box.classList.remove('hidden');
+      box.innerHTML = '<span class="hint">Scoring against Zodiac HR &amp; Training rubric + checking company email waterfall...</span>';
+      try {
+        const res = await api('/api/free-lab/score-post', {
+          method: 'POST',
+          body: JSON.stringify({
+            post_text: it.post_text || '',
+            author_name: it.author_name || '',
+            author_headline: it.author_headline || '',
+            post_age: it.post_age || '',
+            company: '',
+            external_links: it.external_links || [],
+          }),
+        });
+        const sc = res.scoring || {};
+        const r = sc.result || {};
+        const wf = res.email_waterfall || {};
+        const badgeCls = r.priority === 'HOT' || r.priority === 'WARM' ? 'status-ok' : (r.priority === 'REVIEW' ? 'status-warn' : 'status-neutral');
+        box.innerHTML = `
+          <div class="row" style="justify-content:space-between; margin-bottom:4px;">
+            <div>
+              <span class="status-pill ${badgeCls}">${esc(r.priority || 'REJECT')} · ${esc(r.lead_score ?? 0)}/100</span>
+              <span class="status-pill status-neutral" style="margin-left:4px;">${esc(r.buyer_intent || '—')} · ${esc(r.service_category || 'noise')}</span>
+              <span class="hint" style="margin-left:6px;">(${esc(sc.stage || '')})</span>
+            </div>
+            ${wf.domain ? `<span class="hint">Domain: <code>${esc(wf.domain)}</code> · MX: ${wf.mx_valid ? 'Valid' : 'None'}</span>` : ''}
+          </div>
+          ${r.evidence_quote ? `<div style="font-size:12px; margin-bottom:4px;"><strong>Evidence:</strong> &ldquo;${esc(r.evidence_quote)}&rdquo;</div>` : ''}
+          <div style="font-size:12.5px; margin-bottom:4px;">${esc(r.reason || '')}</div>
+          ${(wf.website_emails || []).length ? `<div style="font-size:12px;"><strong>Company Site Emails:</strong> ${wf.website_emails.map(e => `<code>${esc(e)}</code>`).join(', ')}</div>` : ''}
+          ${(wf.pattern_candidates || []).length ? `<div style="font-size:12px;"><strong>MX-Checked Patterns:</strong> ${wf.pattern_candidates.map(e => `<code>${esc(e)}</code>`).join(', ')}</div>` : ''}
+        `;
+      } catch (e) {
+        box.innerHTML = `<span style="color:var(--err-text);">Score test failed: ${esc(e.message)}</span>`;
+      }
+    }
+
+    function renderFreeLab(data) {
+      if (!data) return;
+      const job = data.job || {};
+      const badge = document.getElementById('fl-job-badge');
+      const banner = document.getElementById('fl-status-banner');
+      const bannerTxt = document.getElementById('fl-status-text');
+      const busy = job.status === 'queued' || job.status === 'running';
+
+      ['fl-btn-posts', 'fl-btn-people', 'fl-btn-profile'].forEach(id => {
+        const b = document.getElementById(id);
+        if (b) b.disabled = busy;
+      });
+
+      if (badge) {
+        if (busy) { badge.textContent = `${job.action || 'task'}: ${job.status}...`; badge.className = 'status-pill status-warn'; }
+        else if (job.status === 'completed') { badge.textContent = `Completed (${job.action})`; badge.className = 'status-pill status-ok'; }
+        else if (job.status === 'failed') { badge.textContent = `Failed (${job.action})`; badge.className = 'status-pill status-err'; }
+        else { badge.textContent = 'Idle'; badge.className = 'status-pill status-neutral'; }
+      }
+
+      if (banner && bannerTxt) {
+        if (job.error) {
+          banner.classList.remove('hidden');
+          bannerTxt.style.color = 'var(--err-text)';
+          bannerTxt.textContent = `Error: ${job.error}`;
+        } else if (job.message) {
+          banner.classList.remove('hidden');
+          bannerTxt.style.color = busy ? 'var(--warn-text)' : 'var(--ok-text)';
+          bannerTxt.textContent = job.message;
+        } else {
+          banner.classList.add('hidden');
+        }
+      }
+
+      // Render Posts
+      const pr = data.posts_result;
+      const postsBox = document.getElementById('fl-posts-results');
+      const postsMeta = document.getElementById('fl-posts-meta');
+      const postsRaw = document.getElementById('fl-posts-raw');
+      if (postsBox && pr) {
+        postsMeta.textContent = `· "${pr.query}" (${pr.count} posts in ${pr.duration_sec}s)`;
+        postsRaw.textContent = JSON.stringify(pr, null, 2);
+        const items = pr.items || [];
+        postsBox.innerHTML = !items.length
+          ? '<div class="empty">0 posts matched this query on LinkedIn.</div>'
+          : items.map((it, idx) => `
+            <div style="border:1px solid var(--border); border-radius:10px; padding:12px 14px; margin-bottom:10px;">
+              <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+                <div>
+                  <strong>#${idx + 1} ${esc(it.author_name)}</strong>
+                  ${it.post_age ? `<span class="status-pill status-neutral" style="margin-left:6px;">${esc(it.post_age)}</span>` : ''}
+                  ${it.post_url ? `<span class="status-pill status-ok" style="margin-left:6px;">Post Link Ready</span>` : (it.urn ? `<span class="status-pill status-ok" style="margin-left:6px;">${esc(it.urn)}</span>` : '<span class="status-pill status-neutral" style="margin-left:6px;">Hash ID Only</span>')}
+                </div>
+                <div class="row">
+                  ${it.author_url && it.author_url.includes('/in/') ? `<button class="btn sec sm" onclick="enrichFromFreeLab(${esc(JSON.stringify(it.author_url))})">Test Enrich Author</button>` : ''}
+                  <button class="btn sec sm" onclick="testScoreFreeLabPost(${idx})">Test Zodiac Score</button>
+                  ${it.author_url ? `<a class="btn sec sm" href="${esc(it.author_url)}" target="_blank" rel="noopener">Author</a>` : ''}
+                  ${it.post_url ? `<a class="btn sm" href="${esc(it.post_url)}" target="_blank" rel="noopener">Open Post</a>` : ''}
+                </div>
+              </div>
+              ${it.author_headline ? `<div class="hint" style="margin:0 0 6px;">${esc(it.author_headline)}</div>` : ''}
+              <div style="white-space:pre-wrap; font-size:13px; line-height:1.45;">${esc(it.post_text)}</div>
+              <div style="margin-top:8px; font-size:12px;"><strong>Post Link:</strong> ${it.post_url ? `<a class="link" href="${esc(it.post_url)}" target="_blank" rel="noopener">${esc(it.post_url)}</a>` : '<span style="color:var(--muted);">Not returned by LinkedIn</span>'}</div>
+              ${(it.extracted_emails || []).length ? `<div style="margin-top:4px; font-size:12px;"><strong>Emails found:</strong> ${(it.extracted_emails || []).map(e => `<code>${esc(e)}</code>`).join(', ')}</div>` : ''}
+              ${(it.external_links || []).length ? `<div style="margin-top:4px; font-size:12px;"><strong>Links:</strong> ${(it.external_links || []).map(u => `<a class="link" href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join(' · ')}</div>` : ''}
+              <div id="fl-score-box-${idx}" class="hidden" style="margin-top:8px; padding:10px 12px; border-radius:8px; background:var(--soft); border:1px solid var(--border);"></div>
+            </div>
+          `).join('');
+      } else if (postsBox) {
+        postsMeta.textContent = '';
+        postsRaw.textContent = '';
+        postsBox.innerHTML = '<div class="empty">No Free Post Search run yet. Click <strong>Run Free Post Search</strong> above to test live LinkedIn extraction.</div>';
+      }
+
+      // Render People
+      const pe = data.people_result;
+      const peopleBox = document.getElementById('fl-people-results');
+      const peopleMeta = document.getElementById('fl-people-meta');
+      const peopleRaw = document.getElementById('fl-people-raw');
+      if (peopleBox && pe) {
+        peopleMeta.textContent = `· "${pe.keywords}" (${pe.open_profiles} open, ${pe.masked_profiles} masked in ${pe.duration_sec}s)`;
+        peopleRaw.textContent = JSON.stringify(pe, null, 2);
+        const items = pe.items || [];
+        peopleBox.innerHTML = !items.length
+          ? '<div class="empty">0 people returned on LinkedIn.</div>'
+          : '<div class="table-wrap"><table class="ds-table"><thead><tr><th>Name</th><th>Headline</th><th>Location</th><th>Visibility</th><th>Action</th></tr></thead><tbody>' +
+            items.map(p => `
+              <tr>
+                <td><strong>${esc(p.name)}</strong></td>
+                <td>${esc(p.headline)}${p.current_or_past ? `<div class="hint" style="margin:2px 0 0; font-size:11.5px;">${esc(p.current_or_past)}</div>` : ''}</td>
+                <td>${esc(p.location || '—')}</td>
+                <td>${p.is_masked ? '<span class="status-pill status-warn">Masked (Out of Network)</span>' : '<span class="status-pill status-ok">Open Profile</span>'}</td>
+                <td>${p.profile_url ? `<div class="row"><a class="btn sec sm" href="${esc(p.profile_url)}" target="_blank" rel="noopener">Open</a><button class="btn sec sm" onclick="enrichFromFreeLab(${esc(JSON.stringify(p.profile_url))})">Enrich</button></div>` : '<span class="hint" style="margin:0;">No URL</span>'}</td>
+              </tr>
+            `).join('') + '</tbody></table></div>';
+      } else if (peopleBox) {
+        peopleMeta.textContent = '';
+        peopleRaw.textContent = '';
+        peopleBox.innerHTML = '<div class="empty">No Free People Search run yet. Click <strong>Run Free People Search</strong> above to compare results &amp; check how many profiles are open vs masked.</div>';
+      }
+
+      // Render Profile Enrichment
+      const prof = data.profile_result;
+      const profBox = document.getElementById('fl-profile-results');
+      const profMeta = document.getElementById('fl-profile-meta');
+      const profRaw = document.getElementById('fl-profile-raw');
+      if (profBox && prof) {
+        profMeta.textContent = `· ${prof.full_name || 'Profile'} (${prof.duration_sec}s)`;
+        profRaw.textContent = JSON.stringify(prof, null, 2);
+        profBox.innerHTML = `
+          <div style="border:1px solid var(--border); border-radius:10px; padding:14px;">
+            <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+              <div>
+                <h3 style="margin:0;">${esc(prof.full_name || 'LinkedIn Profile')}</h3>
+                <div class="hint" style="margin:2px 0 0;">${esc(prof.headline || '')}</div>
+              </div>
+              <a class="btn sec sm" href="${esc(prof.profile_url)}" target="_blank" rel="noopener">Open Profile</a>
+            </div>
+            <div class="grid-2" style="font-size:13px; margin:10px 0;">
+              <div><strong>Location:</strong> ${esc(prof.location || '—')}</div>
+              <div><strong>Connections:</strong> ${esc(prof.connections || '—')}</div>
+              <div><strong>Current Company:</strong> ${prof.current_company_url ? `<a class="link" href="${esc(prof.current_company_url)}" target="_blank" rel="noopener">${esc(prof.current_company)}</a>` : esc(prof.current_company || '—')}</div>
+              <div><strong>Emails in Bio:</strong> ${(prof.extracted_emails || []).length ? (prof.extracted_emails || []).map(e => `<code>${esc(e)}</code>`).join(', ') : '<span style="color:var(--muted);">None public (LinkedIn privacy)</span>'}</div>
+            </div>
+            ${prof.about ? `<div style="margin-top:8px;"><strong>About:</strong><div style="white-space:pre-wrap; font-size:12.5px; color:var(--text-secondary); margin-top:3px;">${esc(prof.about)}</div></div>` : ''}
+            ${prof.experience ? `<div style="margin-top:10px;"><strong>Experience:</strong><div style="white-space:pre-wrap; font-size:12.5px; color:var(--text-secondary); margin-top:3px;">${esc(prof.experience)}</div></div>` : ''}
+          </div>
+        `;
+      } else if (profBox) {
+        profMeta.textContent = '';
+        profRaw.textContent = '';
+        profBox.innerHTML = '<div class="empty">No profile enriched yet. Paste any <code>/in/...</code> URL or click <strong>Enrich</strong> on any Post or People card above.</div>';
+      }
+    }
+
     syncThemeToggleLabel();
     refreshState();
     refreshWaBot();
     refreshChatGPTStatus();
     setInterval(refreshState, 8000);
-    setInterval(() => { if (activeTab === 'setup') { refreshWaBot(); refreshChatGPTStatus(); } }, 4000);
+    setInterval(() => {
+      if (activeTab === 'setup') { refreshWaBot(); refreshChatGPTStatus(); }
+      if (activeTab === 'free-lab' && freeLabState && freeLabState.job && (freeLabState.job.status === 'queued' || freeLabState.job.status === 'running')) {
+        loadFreeLabState();
+      }
+    }, 3000);
   </script>
 </body>
 </html>

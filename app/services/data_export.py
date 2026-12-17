@@ -71,12 +71,21 @@ LEADS_COLUMNS: list[tuple[str, str]] = [
     ("author_profile_url", "LinkedIn Profile"),
     ("company_linkedin", "Company LinkedIn"),
     ("status", "Status"),
-    ("lead_score", "Score"),
+    ("priority", "Priority"),
+    ("lead_score", "Score (0-100)"),
+    ("service_category", "HR Service Category"),
+    ("required_service", "Required HR Service"),
+    ("buyer_intent", "Buyer Intent"),
+    ("evidence_quote", "Buying-Intent Evidence"),
+    ("urgency", "Urgency"),
+    ("hiring_volume", "Hiring Volume"),
+    ("location", "Requirement Location"),
     ("role", "Target Role"),
     ("skills", "Skills"),
     ("industry", "Industry"),
     ("reason", "AI Assessment"),
     ("matched_client", "Matched Client"),
+    ("follow_up_status", "Follow-Up Status"),
     ("outreach_status", "Outreach Status"),
     ("reply_text", "Reply Received"),
     ("post_url", "Post Link"),
@@ -85,7 +94,8 @@ LEADS_COLUMNS: list[tuple[str, str]] = [
     ("drafted_comment", "Drafted Comment"),
     ("drafted_dm", "Drafted DM"),
     ("source", "Source"),
-    ("detected_at", "Last Updated"),
+    ("post_published_at", "Post Date"),
+    ("detected_at", "Discovered At"),
 ]
 
 LEADS_PDF_COLUMNS: list[tuple[str, str, float]] = [
@@ -745,9 +755,11 @@ async def fetch_leads_dataset(
     """Build normalized, validated post-lead records from posts + analyses + actions + replies + prospects."""
     res = await session.execute(
         text(
-            "SELECT p.id, p.source, p.source_post_id, p.author_name, p.author_url, p.author_headline, "
-            "p.company, p.post_text, p.detected_at, p.status, "
-            "a.role, a.skills, a.industry, a.lead_score, a.llm_raw, "
+            "SELECT p.id, p.source, p.source_post_id, p.canonical_post_url, p.author_name, p.author_url, p.author_headline, "
+            "p.company, p.post_text, p.detected_at, p.post_published_at, p.status, p.is_duplicate, "
+            "p.follow_up_status, p.follow_up_notes, "
+            "a.role, a.skills, a.industry, a.lead_score, a.priority, a.service_category, a.required_service, "
+            "a.location AS req_location, a.urgency, a.hiring_volume, a.buyer_intent, a.evidence_quote, a.contact_info, a.llm_raw, "
             "c.client_name AS matched_client_name, c.anonymised AS matched_client_anonymised, "
             "pr.company AS prospect_company, pr.raw_enrichment AS prospect_raw, "
             "rep.reply_text "
@@ -848,20 +860,30 @@ async def fetch_leads_dataset(
                 "author_profile_url": profile_url,
                 "company_linkedin": company_linkedin,
                 "status": str(r["status"] or "").strip(),
+                "priority": str(r.get("priority") or analysis_obj.get("priority") or "").strip(),
                 "lead_score": r["lead_score"] if r["lead_score"] is not None else "",
+                "service_category": str(r.get("service_category") or analysis_obj.get("service_category") or "").strip(),
+                "required_service": str(r.get("required_service") or analysis_obj.get("required_service") or "").strip(),
+                "buyer_intent": str(r.get("buyer_intent") or analysis_obj.get("buyer_intent") or "").strip(),
+                "evidence_quote": str(r.get("evidence_quote") or analysis_obj.get("evidence_quote") or "").strip(),
+                "urgency": str(r.get("urgency") or analysis_obj.get("urgency") or "").strip(),
+                "hiring_volume": str(r.get("hiring_volume") or analysis_obj.get("hiring_volume") or "").strip(),
+                "location": str(r.get("req_location") or analysis_obj.get("requirement_location") or analysis_obj.get("company_location") or "").strip(),
                 "role": normalize_job_title(r["role"]),
                 "skills": ", ".join(str(x).strip() for x in (r["skills"] or []) if x),
                 "industry": normalize_industries(r["industry"]),
                 "reason": str(analysis_obj.get("reason") or "").strip(),
                 "matched_client": matched_client,
+                "follow_up_status": str(r.get("follow_up_status") or "new").strip(),
                 "outreach_status": _summarize_actions(actions_by_post.get(int(r["id"]), [])),
                 "reply_text": str(r["reply_text"] or "").strip(),
-                "post_url": resolve_post_url(r["source_post_id"]),
+                "post_url": resolve_post_url(r.get("canonical_post_url") or r["source_post_id"]),
                 "extracted_links": ", ".join(links),
                 "post_text": post_text,
                 "drafted_comment": str(llm_raw.get("drafted_comment") or "").strip(),
                 "drafted_dm": str(llm_raw.get("drafted_dm") or "").strip(),
                 "source": str(r["source"] or "apify").strip(),
+                "post_published_at": _format_timestamp(r.get("post_published_at") or r["detected_at"]),
                 "detected_at": _format_timestamp(r["detected_at"]),
             },
             is_company=is_company,

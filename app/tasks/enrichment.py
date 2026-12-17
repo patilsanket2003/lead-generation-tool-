@@ -17,6 +17,9 @@ from app.services.apify_client import (
     run_b2b_lead_scraper,
     run_linkedin_profile_scraper,
 )
+from app.services.free_scraper import free_enrich_profile, free_search_people
+from app.services.lead_scoring import enrich_company_email_waterfall
+from app.services.scraper_guard import get_scraper_provider
 from app.services.telegram_client import send_text_alert_sync
 
 logger = logging.getLogger(__name__)
@@ -79,17 +82,53 @@ def enrich_prospect(profile_url: str, post_id: int) -> dict[str, Any]:
         )
         return {"status": "disabled", "post_id": post_id}
 
-    try:
-        enriched = asyncio.run(run_linkedin_profile_scraper(profile_url))
-    except MissingCredentialError as exc:
-        write_audit_log_sync("ERROR", "enrichment", str(exc), {"profile_url": profile_url})
-        raise
+    provider = get_scraper_provider()
+    if provider in {"stealth", "hybrid"}:
+        with get_sync_session() as session:
+            post_row = session.execute(
+                text("SELECT author_name, author_headline, company, post_text FROM posts WHERE id = :post_id"),
+                {"post_id": post_id},
+            ).mappings().first()
+        post_dict = dict(post_row) if post_row else {}
+        enriched: dict[str, Any] = {
+            "linkedin_profile_url": profile_url,
+            "name": post_dict.get("author_name"),
+            "headline": post_dict.get("author_headline"),
+            "company": post_dict.get("company"),
+            "company_headcount": None,
+            "company_industry": None,
+            "enrichment_source": "stealth_waterfall",
+            "raw_enrichment": {},
+        }
+        try:
+            prof = asyncio.run(free_enrich_profile(profile_url=profile_url, enforce_guard=True))
+            enriched["name"] = prof.get("full_name") or enriched["name"]
+            enriched["headline"] = prof.get("headline") or enriched["headline"]
+            enriched["company"] = prof.get("current_company") or enriched["company"]
+            enriched["raw_enrichment"] = prof
+            enriched["enrichment_source"] = "stealth_browser"
+        except Exception as exc:
+            # Safe quota/proxy/schedule skip: fall back to zero-LinkedIn-risk email waterfall
+            wf = asyncio.run(
+                enrich_company_email_waterfall(
+                    company_name=str(enriched["company"] or ""),
+                    author_name=str(enriched["name"] or ""),
+                    post_text=str(post_dict.get("post_text") or ""),
+                )
+            )
+            enriched["raw_enrichment"] = {"email_waterfall": wf, "profile_visit_skipped": str(exc)}
+    else:
+        try:
+            enriched = asyncio.run(run_linkedin_profile_scraper(profile_url))
+        except MissingCredentialError as exc:
+            write_audit_log_sync("ERROR", "enrichment", str(exc), {"profile_url": profile_url})
+            raise
 
     headline = enriched.get("headline")
     company = enriched.get("company")
     name = enriched.get("name")
     enrichment_source = enriched.get("enrichment_source") or "apify_free"
-    if not headline or not company:
+    if provider == "apify" and (not headline or not company):
         enrichment_source = "apify_free_limited"
 
     with get_sync_session() as session:
@@ -171,28 +210,57 @@ def find_b2b_leads(
         )
         return {"status": "disabled", "saved": 0}
 
-    try:
-        leads = asyncio.run(
-            run_b2b_lead_scraper(
-                titles=titles,
-                industries=industries,
-                countries=countries,
-                company_names=company_names,
-                has_email=has_email,
-                total_results=total_results,
+    provider = get_scraper_provider()
+    if provider == "stealth":
+        search_terms = " ".join([*(titles or []), *(industries or []), *(countries or []), *(company_names or [])]).strip() or "HR Manager India"
+        try:
+            res = asyncio.run(
+                free_search_people(
+                    keywords=search_terms,
+                    max_results=min(10, int(total_results or 10)),
+                    enforce_guard=True,
+                )
             )
-        )
-    except MissingCredentialError as exc:
-        write_audit_log_sync("ERROR", "enrichment", str(exc))
-        raise
-    except Exception as exc:
-        write_audit_log_sync(
-            "ERROR",
-            "enrichment",
-            f"PipelineLabs lead search failed: {exc}",
-            {"titles": titles or [], "industries": industries or [], "countries": countries or []},
-        )
-        raise
+            leads = []
+            for p in res.get("items") or []:
+                if not p.get("profile_url"):
+                    continue
+                leads.append({
+                    "linkedin_profile_url": p["profile_url"],
+                    "name": p.get("name"),
+                    "headline": p.get("headline"),
+                    "company": p.get("current_or_past") or None,
+                    "company_headcount": None,
+                    "company_industry": ", ".join(industries or []) or None,
+                    "enrichment_source": "stealth_people",
+                    "raw_enrichment": p,
+                })
+        except Exception as exc:
+            write_audit_log_sync("WARNING", "enrichment", f"Stealth people search skipped: {exc}")
+            return {"status": "guarded_skip", "saved": 0, "reason": str(exc)}
+    else:
+        try:
+            leads = asyncio.run(
+                run_b2b_lead_scraper(
+                    titles=titles,
+                    industries=industries,
+                    countries=countries,
+                    company_names=company_names,
+                    has_email=has_email,
+                    total_results=total_results,
+                )
+            )
+        except MissingCredentialError as exc:
+            write_audit_log_sync("ERROR", "enrichment", str(exc))
+            raise
+        except Exception as exc:
+            write_audit_log_sync(
+                "ERROR",
+                "enrichment",
+                f"PipelineLabs lead search failed: {exc}",
+                {"titles": titles or [], "industries": industries or [], "countries": countries or []},
+            )
+            raise
 
     saved_count = 0
     with get_sync_session() as session:

@@ -1,0 +1,214 @@
+# Configurable B2B HR Consultancy Service Catalogue, Buying-Intent Keywords & Negative Filters.
+# Edit here or via the Setup/Keywords API — no code changes required.
+
+services_catalogue:
+  - Permanent recruitment
+  - Contract staffing
+  - Temporary staffing
+  - IT staffing
+  - Non-IT staffing
+  - Executive search and headhunting
+  - Leadership hiring
+  - Bulk and mass hiring
+  - Blue-collar and white-collar recruitment
+  - Manpower supply
+  - Recruitment Process Outsourcing (RPO)
+  - Business Process Outsourcing (BPO) staffing
+  - HR outsourcing (HRO)
+  - Payroll outsourcing and management
+  - Third-party payroll
+  - Employee onboarding
+  - Background verification
+  - HR compliance
+  - Statutory compliance
+  - Labour law compliance
+  - HR consulting and advisory
+  - HR policy development
+  - HR operations outsourcing
+  - Talent acquisition outsourcing
+  - Employer of Record (EOR)
+  - Professional Employer Organization (PEO)
+  - Workforce management
+  - Campus recruitment
+  - International recruitment
+  - Training and development
+  - Employee benefits administration
+  - Managed staffing services
+  - Vendor management services
+
+keyword_intelligence:
+  recruitment_and_staffing:
+    - looking for recruitment agencies
+    - looking for staffing agencies
+    - need recruitment partners
+    - seeking hiring partners
+    - looking for recruitment consultants
+    - hiring agency required
+    - recruitment consultancy required
+    - staffing partner required
+    - manpower agency required
+    - manpower supplier required
+    - looking for manpower vendors
+    - need recruitment support
+    - external recruitment support
+    - bulk hiring agency required
+    - looking for hiring vendors
+    - seeking talent acquisition partners
+    - need executive search firms
+    - looking for headhunters
+    - contract staffing requirements
+    - temporary staffing requirements
+    - third-party staffing requirements
+
+  vendor_empanelment_and_procurement:
+    - recruitment vendor empanelment
+    - staffing vendor empanelment
+    - hr vendor empanelment
+    - empanelling recruitment agencies
+    - onboarding staffing vendors
+    - vendor onboarding
+    - inviting recruitment vendors
+    - inviting staffing partners
+    - recruitment vendor registration
+    - staffing vendor registration
+    - approved vendor list
+    - preferred supplier list
+    - recruitment vendor requirements
+    - staffing vendor requirements
+    - manpower vendor requirements
+    - hr service provider requirements
+    - recruitment rfp
+    - staffing rfp
+    - hr outsourcing rfp
+    - request for proposal
+    - request for quotation
+    - expression of interest
+    - invitation to tender
+    - manpower supply tender
+    - staffing service tender
+    - recruitment service tender
+    - recruitment agency partnership
+    - vendor collaboration opportunities
+
+  hr_outsourcing_and_payroll:
+    - looking for hr outsourcing partners
+    - need hr consultancy services
+    - looking for hr service providers
+    - seeking hr consulting firms
+    - need payroll outsourcing
+    - looking for payroll vendors
+    - third-party payroll partner required
+    - looking for compliance consultants
+    - need statutory compliance support
+    - looking for hr operations partners
+    - recruitment process outsourcing partner
+    - looking for rpo providers
+    - looking for eor providers
+    - looking for workforce management partners
+    - background verification vendor required
+    - need outsourced hr support
+    - corporate training partner required
+    - posh training vendor
+
+  natural_language_buying_intent:
+    - can anyone recommend a recruitment agency
+    - does anyone know a good staffing company
+    - please suggest reliable hr consultancies
+    - we are looking to partner with recruitment firms
+    - we are expanding our recruitment vendor network
+    - interested agencies can connect with us
+    - staffing agencies please reach out
+    - recruitment vendors please dm
+    - share your company profile
+    - please share your commercial proposal
+    - looking to onboard new vendors
+    - we are inviting proposals from staffing companies
+    - agencies with relevant experience can contact us
+    - looking for external support for our hiring needs
+    - need help managing our workforce
+    - planning to outsource our hr operations
+    - looking for a reliable manpower supply partner
+    - seeking agencies that can fulfil our hiring requirements
+    # Regional / Hinglish / informal buying intent
+    - koi achhi recruitment agency suggest karega
+    - staffing vendor chahiye
+    - manpower supplier chahiye
+    - hr agency ki zarurat hai
+    - consultant chahiye hiring ke liye
+    - agencies pls dm
+    - vendors can dm
+
+negative_filters:
+  no_agency_phrases:
+    - no agencies
+    - no recruitment agencies
+    - no staffing agencies
+    - agencies please excuse
+    - vendors please do not contact
+    - direct candidates only
+    - strictly no vendors
+    - consultancies excuse
+    - no third party recruiters
+    - no third-party recruiters
+
+  job_seeker_phrases:
+    - "#opentowork"
+    - open to work
+    - open to opportunities
+    - actively looking for job
+    - actively looking for a job
+    - looking for job change
+    - seeking job opportunity
+    - looking for my next role
+    - please find attached my resume
+    - immediately available for job
+
+  seller_self_promo_patterns:
+    - "\\bwe are a (?:leading )?(?:staffing|recruitment|hr) (?:agency|company|firm|consultancy)\\b"
+    - "\\bwe handle (?:both )?(?:it|non-it) (?:and non-it )?(?:hiring|recruitment|staffing)\\b"
+    - "\\bif your team is looking to outsource recruitment\\b"
+    - "\\bwe can take that load off your hands\\b"
+    - "\\bwe're also open to vendor and sub-vendor empanelment\\b"
+    - "\\bif you are an? hr manager.{0,80}looking for staffing support\\b"
+    - "\\blooking for direct (?:it )?staffing partnerships\\b"
+    - "\\bis your organization currently hiring\\b"
+    - "\\bwe help (?:companies|organizations|businesses|startups) hire\\b"
+    - "\\bwe offer (?:end-to-end )?(?:recruitment|staffing|hr|payroll) services\\b"
+    - "\\bour staffing capabilities\\b"
+    - "\\bwhy partner with\\b"
+    - "\\bconnect businesses with the right\\b"
+    - "\\bconnecting businesses with the right\\b"
+    - "\\b\\d[\\d,+]*\\s+(?:it )?candidate profiles\\b"
+    - "\\b\\d+\\+?\\s+(?:it )?bench resources\\b"
+    - "\\bc2c\\s*&\\s*b2b\\s*vendors\\b"
+    - "\\bpartner with us for (?:your )?hiring\\b"
+    - "\\bdm us for (?:staffing|recruitment|hiring|hr)\\b"
+
+query_generator_defaults:
+  locations:
+    - India
+    - Mumbai
+    - Delhi NCR
+    - Bengaluru
+    - Pune
+    - Hyderabad
+    - Chennai
+  service_terms:
+    - recruitment agency
+    - staffing partner
+    - manpower supplier
+    - RPO partner
+    - payroll outsourcing
+    - HR consultancy
+    - corporate training partner
+    - compliance consultant
+  intent_terms:
+    - looking for
+    - vendor empanelment
+    - onboarding
+    - RFP
+    - required
+    - recommend
+    - interested agencies
+    - share company profile
+

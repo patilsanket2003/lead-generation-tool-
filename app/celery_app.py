@@ -24,6 +24,7 @@ celery_app = Celery(
         "app.tasks.enrichment",
         "app.tasks.publisher",
         "app.tasks.image_gen",
+        "app.tasks.free_lab",
     ],
 )
 

@@ -4563,7 +4563,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 </div>
                 <div id="li-modal-status" class="hint" style="padding:8px 14px; margin:0; border-bottom:1px solid var(--border, #e2e8f0);">Connecting...</div>
                 <div style="background:#0f172a; display:flex; align-items:center; justify-content:center; min-height:400px;">
-                  <img id="li-modal-screen" alt="LinkedIn login screen" tabindex="0" style="width:100%; max-width:500px; height:auto; display:block; cursor:pointer; outline:none;" />
+                  <img id="li-modal-screen" alt="" tabindex="0" style="width:100%; max-width:500px; height:auto; display:none; cursor:pointer; outline:none;" />
+                  <span id="li-modal-placeholder" class="hint" style="color:#94a3b8;">Waiting for browser video stream...</span>
                 </div>
                 <div class="hint" style="padding:8px 14px; margin:0;">Click inside the window to focus and type normally. It closes automatically once you&rsquo;re signed in.</div>
               </div>
@@ -5890,6 +5891,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const titleEl = document.getElementById('li-modal-title');
       const statusEl = document.getElementById('li-modal-status');
       const screenEl = document.getElementById('li-modal-screen');
+      const placeholderEl = document.getElementById('li-modal-placeholder');
       const idEl = document.getElementById('li-identity');
       const roleEl = document.getElementById('li-role-select');
       const identity_name = idEl ? idEl.value.trim() : '';
@@ -5898,6 +5900,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       if (titleEl) titleEl.textContent = `${label} Sign In`;
       modal.classList.remove('hidden');
       screenEl.removeAttribute('src');
+      screenEl.style.display = 'none';
+      if (placeholderEl) { placeholderEl.style.display = 'block'; placeholderEl.textContent = 'Connecting to login browser...'; }
       statusEl.textContent = `Starting ${label} login browser...`;
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -5911,6 +5915,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const msg = JSON.parse(ev.data);
         if (msg.type === 'frame' && msg.data) {
           screenEl.src = 'data:image/jpeg;base64,' + msg.data;
+          screenEl.style.display = 'block';
+          if (placeholderEl) placeholderEl.style.display = 'none';
         } else if (msg.type === 'status') {
           if (msg.width && msg.height) _liViewport = { w: msg.width, h: msg.height };
           statusEl.textContent = msg.message || 'Starting...';
@@ -5930,12 +5936,23 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           }
         } else if (msg.type === 'error') {
           statusEl.textContent = msg.message || 'Login error.';
+          if (placeholderEl) placeholderEl.textContent = msg.message || 'Login error.';
           notify(msg.message || `${label} login error.`);
         }
       };
 
-      ws.onclose = () => {
-        if (_liLoginWs === ws) _liLoginWs = null;
+      ws.onerror = () => {
+        statusEl.textContent = 'WebSocket connection failed. Please retry or use cookie/email login.';
+        if (placeholderEl) placeholderEl.textContent = 'Could not connect to browser stream.';
+      };
+
+      ws.onclose = (ev) => {
+        if (_liLoginWs === ws) {
+          _liLoginWs = null;
+          if (ev.code !== 1000 && !screenEl.src && placeholderEl) {
+            placeholderEl.textContent = `Connection closed (code ${ev.code}). Please try again.`;
+          }
+        }
       };
 
       screenEl.onclick = (e) => {

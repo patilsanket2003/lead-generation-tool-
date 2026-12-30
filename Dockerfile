@@ -14,7 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip install --upgrade pip && \
     pip install \
         fastapi \
-        uvicorn \
+        "uvicorn[standard]" \
+        websockets \
         celery \
         redis \
         asyncpg \

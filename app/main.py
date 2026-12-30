@@ -4555,21 +4555,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               </div>
             </div>
 
-            <div id="li-login-modal" class="hidden" style="position:fixed; inset:0; background:rgba(15,23,42,0.72); z-index:9999; display:flex; align-items:center; justify-content:center; padding:16px;">
-              <div style="background:var(--card, #fff); color:var(--text, #111); border-radius:12px; width:100%; max-width:540px; overflow:hidden; box-shadow:0 20px 50px rgba(0,0,0,0.4);">
-                <div style="display:flex; align-items:center; justify-content:space-between; padding:10px 14px; border-bottom:1px solid var(--border, #e2e8f0);">
-                  <strong id="li-modal-title" style="font-size:14px;">LinkedIn Sign In</strong>
-                  <button type="button" class="btn sec sm" onclick="closeLinkedInWindow()">Close</button>
-                </div>
-                <div id="li-modal-status" class="hint" style="padding:8px 14px; margin:0; border-bottom:1px solid var(--border, #e2e8f0);">Connecting...</div>
-                <div style="background:#0f172a; display:flex; align-items:center; justify-content:center; min-height:400px;">
-                  <img id="li-modal-screen" alt="" tabindex="0" style="width:100%; max-width:500px; height:auto; display:none; cursor:pointer; outline:none;" />
-                  <span id="li-modal-placeholder" class="hint" style="color:#94a3b8;">Waiting for browser video stream...</span>
-                </div>
-                <div class="hint" style="padding:8px 14px; margin:0;">Click inside the window to focus and type normally. It closes automatically once you&rsquo;re signed in.</div>
-              </div>
-            </div>
-
             <div id="cookie-login-box" class="hidden" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
               <div class="grid-2">
                 <div>
@@ -7413,6 +7398,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
     }, 3000);
   </script>
+  <div id="li-login-modal" class="hidden" style="position:fixed; inset:0; background:rgba(15,23,42,0.72); z-index:9999; display:flex; align-items:center; justify-content:center; padding:16px;">
+    <div style="background:var(--card, #fff); color:var(--text, #111); border-radius:12px; width:100%; max-width:540px; overflow:hidden; box-shadow:0 20px 50px rgba(0,0,0,0.4);">
+      <div style="display:flex; align-items:center; justify-content:space-between; padding:10px 14px; border-bottom:1px solid var(--border, #e2e8f0);">
+        <strong id="li-modal-title" style="font-size:14px;">LinkedIn Sign In</strong>
+        <button type="button" class="btn sec sm" onclick="closeLinkedInWindow()">Close</button>
+      </div>
+      <div id="li-modal-status" class="hint" style="padding:8px 14px; margin:0; border-bottom:1px solid var(--border, #e2e8f0);">Connecting...</div>
+      <div style="background:#0f172a; display:flex; align-items:center; justify-content:center; min-height:400px;">
+        <img id="li-modal-screen" alt="" tabindex="0" style="width:100%; max-width:500px; height:auto; display:none; cursor:pointer; outline:none;" />
+        <span id="li-modal-placeholder" class="hint" style="color:#94a3b8;">Waiting for browser video stream...</span>
+      </div>
+      <div class="hint" style="padding:8px 14px; margin:0;">Click inside the window to focus and type normally. It closes automatically once you&rsquo;re signed in.</div>
+    </div>
+  </div>
 </body>
 </html>
 """

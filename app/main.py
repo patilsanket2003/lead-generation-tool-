@@ -19,7 +19,7 @@ import httpx
 import redis.asyncio as aioredis
 import yaml
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from sqlalchemy import text
 
@@ -114,6 +114,7 @@ from app.services.keyword_intelligence import (
     save_hr_catalogue,
 )
 from app.services.lead_scoring import enrich_company_email_waterfall, score_post_preview
+from app.services.linkedin_login_session import run_interactive_login_ws
 from app.services.scraper_guard import (
     add_scraper_identity,
     clear_scraper_lock,
@@ -1309,6 +1310,94 @@ async def connect_linkedin_session(request: Request, payload: LinkedInConnectReq
     except Exception as exc:
         await write_audit_log_async("ERROR", "api", f"Failed saving LinkedIn cookies: {exc}")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.websocket("/ws/linkedin/login")
+async def websocket_linkedin_login(
+    websocket: WebSocket,
+    identity_name: str = Query(default=""),
+    is_scraper: bool = Query(default=False),
+) -> None:
+    """Open an interactive LinkedIn browser login modal for any authenticated user."""
+    await websocket.accept()
+    user = await _resolve_request_user(websocket)  # type: ignore[arg-type]
+    if user is None:
+        await websocket.send_json({"type": "error", "message": "Please sign in to the dashboard first."})
+        await websocket.close(code=4401)
+        return
+
+    resolved_identity = _effective_linkedin_identity(user, identity_name or None, is_scraper=is_scraper)
+    if not all(c.isalnum() or c in {"-", "_"} for c in resolved_identity):
+        await websocket.send_json({"type": "error", "message": "Invalid identity name."})
+        await websocket.close(code=1008)
+        return
+
+    async def _on_saved(saved_identity: str, cookies: list[dict[str, Any]]) -> None:
+        cookie_count = len(cookies)
+        if is_scraper:
+            add_scraper_identity(saved_identity)
+        elif not saved_identity.startswith("tl-"):
+            set_active_identity_name(saved_identity)
+            clear_connected_linkedin_profile(saved_identity)
+            _upsert_env_key("STEALTH_IDENTITY_NAME", saved_identity)
+        else:
+            clear_connected_linkedin_profile(saved_identity)
+        await write_audit_log_async(
+            "INFO",
+            "api",
+            f"Interactive browser login saved {cookie_count} LinkedIn cookie(s) for '{saved_identity}'.",
+            {"identity_name": saved_identity, "cookie_count": cookie_count},
+        )
+
+    await run_interactive_login_ws(
+        websocket,
+        identity_name=resolved_identity,
+        sessions_dir=SESSIONS_COOKIE_DIR,
+        platform="linkedin",
+        on_saved=_on_saved,
+    )
+
+
+@app.websocket("/ws/chatgpt/login")
+async def websocket_chatgpt_login(websocket: WebSocket) -> None:
+    """Open an interactive ChatGPT browser login modal for any authenticated user."""
+    await websocket.accept()
+    user = await _resolve_request_user(websocket)  # type: ignore[arg-type]
+    if user is None:
+        await websocket.send_json({"type": "error", "message": "Please sign in to the dashboard first."})
+        await websocket.close(code=4401)
+        return
+
+    resolved_identity = _effective_linkedin_identity(user, None, is_scraper=False)
+
+    async def _on_saved(saved_identity: str, cookies: list[dict[str, Any]]) -> None:
+        try:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                await client.post(
+                    f"{_chatgpt_worker_url()}/session/cookies",
+                    json={"cookies_json": json.dumps(cookies)},
+                )
+        except Exception as exc:
+            await write_audit_log_async(
+                "WARNING",
+                "api",
+                f"Saved ChatGPT cookies for '{saved_identity}' but worker sync failed: {exc}",
+            )
+            return
+        await write_audit_log_async(
+            "INFO",
+            "api",
+            f"Interactive browser login synced {len(cookies)} ChatGPT cookie(s) for '{saved_identity}'.",
+            {"identity_name": saved_identity, "cookie_count": len(cookies)},
+        )
+
+    await run_interactive_login_ws(
+        websocket,
+        identity_name=resolved_identity,
+        sessions_dir=SESSIONS_COOKIE_DIR,
+        platform="chatgpt",
+        on_saved=_on_saved,
+    )
 
 
 async def _close_pending_login() -> None:
@@ -4444,7 +4533,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 </div>
               </div>
               <div class="row" style="margin-bottom: 8px;">
-                <button class="btn sm" onclick="loginWithPassword()">Sign In to LinkedIn</button>
+                <button class="btn sm" onclick="openLinkedInWindow()">Open Login Window</button>
+                <button class="btn sec sm" onclick="loginWithPassword()">Sign In to LinkedIn</button>
                 <button class="btn sec sm" onclick="toggleCookieMode()">Use cookie instead</button>
                 <button class="btn sec sm" onclick="resetSafetyLock()">Reset Safety Pause</button>
               </div>
@@ -4462,6 +4552,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <label>Check your LinkedIn mobile app &amp; tap &ldquo;Yes, it&rsquo;s me&rdquo;, then click below</label>
               <div class="row">
                 <button type="button" class="btn sm" onclick="checkLoginApproval()">Check Approval</button>
+              </div>
+            </div>
+
+            <div id="li-login-modal" class="hidden" style="position:fixed; inset:0; background:rgba(15,23,42,0.72); z-index:9999; display:flex; align-items:center; justify-content:center; padding:16px;">
+              <div style="background:var(--card, #fff); color:var(--text, #111); border-radius:12px; width:100%; max-width:540px; overflow:hidden; box-shadow:0 20px 50px rgba(0,0,0,0.4);">
+                <div style="display:flex; align-items:center; justify-content:space-between; padding:10px 14px; border-bottom:1px solid var(--border, #e2e8f0);">
+                  <strong id="li-modal-title" style="font-size:14px;">LinkedIn Sign In</strong>
+                  <button type="button" class="btn sec sm" onclick="closeLinkedInWindow()">Close</button>
+                </div>
+                <div id="li-modal-status" class="hint" style="padding:8px 14px; margin:0; border-bottom:1px solid var(--border, #e2e8f0);">Connecting...</div>
+                <div style="background:#0f172a; display:flex; align-items:center; justify-content:center; min-height:400px;">
+                  <img id="li-modal-screen" alt="LinkedIn login screen" tabindex="0" style="width:100%; max-width:500px; height:auto; display:block; cursor:pointer; outline:none;" />
+                </div>
+                <div class="hint" style="padding:8px 14px; margin:0;">Click inside the window to focus and type normally. It closes automatically once you&rsquo;re signed in.</div>
               </div>
             </div>
 
@@ -4596,7 +4700,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 </div>
               </div>
               <div class="row" style="margin-bottom: 8px;">
-                <button type="button" class="btn sm" onclick="loginChatGPTWithPassword()">Sign In to ChatGPT</button>
+                <button type="button" class="btn sm" onclick="openLinkedInWindow('chatgpt')">Open Login Window</button>
+                <button type="button" class="btn sec sm" onclick="loginChatGPTWithPassword()">Sign In to ChatGPT</button>
                 <button type="button" class="btn sec sm" onclick="openChatGPTBrowserWindow()">Open Chrome Window</button>
                 <button type="button" class="btn sec sm" onclick="toggleChatGPTCookieMode()">Use cookies instead</button>
               </div>
@@ -5772,6 +5877,102 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         notify('LinkedIn account disconnected.');
         await refreshState();
       } catch (e) { notify('Error disconnecting: ' + e.message); }
+    }
+
+    let _liLoginWs = null;
+    let _liViewport = { w: 500, h: 640 };
+
+    function openLinkedInWindow(platform = 'linkedin') {
+      closeLinkedInWindow();
+      const isChatGPT = platform === 'chatgpt';
+      const label = isChatGPT ? 'ChatGPT' : 'LinkedIn';
+      const modal = document.getElementById('li-login-modal');
+      const titleEl = document.getElementById('li-modal-title');
+      const statusEl = document.getElementById('li-modal-status');
+      const screenEl = document.getElementById('li-modal-screen');
+      const idEl = document.getElementById('li-identity');
+      const roleEl = document.getElementById('li-role-select');
+      const identity_name = idEl ? idEl.value.trim() : '';
+      const is_scraper = !isChatGPT && Boolean(roleEl && roleEl.value === 'scraper');
+
+      if (titleEl) titleEl.textContent = `${label} Sign In`;
+      modal.classList.remove('hidden');
+      screenEl.removeAttribute('src');
+      statusEl.textContent = `Starting ${label} login browser...`;
+
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsPath = isChatGPT
+        ? `${proto}//${window.location.host}/ws/chatgpt/login`
+        : `${proto}//${window.location.host}/ws/linkedin/login?${new URLSearchParams({ identity_name, is_scraper: String(is_scraper) })}`;
+      const ws = new WebSocket(wsPath);
+      _liLoginWs = ws;
+
+      ws.onmessage = async (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'frame' && msg.data) {
+          screenEl.src = 'data:image/jpeg;base64,' + msg.data;
+        } else if (msg.type === 'status') {
+          if (msg.width && msg.height) _liViewport = { w: msg.width, h: msg.height };
+          statusEl.textContent = msg.message || 'Starting...';
+        } else if (msg.type === 'ready') {
+          statusEl.textContent = msg.message || 'Ready — sign in below.';
+          screenEl.focus();
+        } else if (msg.type === 'connected') {
+          statusEl.textContent = msg.message || 'Connected!';
+          notify(msg.message || `${label} connected!`);
+          closeLinkedInWindow();
+          if (isChatGPT) {
+            if (typeof refreshChatGPTStatus === 'function') await refreshChatGPTStatus();
+          } else if (is_scraper && typeof loadScraperGuard === 'function') {
+            await loadScraperGuard();
+          } else {
+            await verifyLinkedIn();
+          }
+        } else if (msg.type === 'error') {
+          statusEl.textContent = msg.message || 'Login error.';
+          notify(msg.message || `${label} login error.`);
+        }
+      };
+
+      ws.onclose = () => {
+        if (_liLoginWs === ws) _liLoginWs = null;
+      };
+
+      screenEl.onclick = (e) => {
+        if (!_liLoginWs || _liLoginWs.readyState !== 1) return;
+        const rect = screenEl.getBoundingClientRect();
+        const x = ((e.clientX - rect.left) / rect.width) * _liViewport.w;
+        const y = ((e.clientY - rect.top) / rect.height) * _liViewport.h;
+        _liLoginWs.send(JSON.stringify({ type: 'click', x, y }));
+        screenEl.focus();
+      };
+
+      screenEl.onwheel = (e) => {
+        if (!_liLoginWs || _liLoginWs.readyState !== 1) return;
+        e.preventDefault();
+        _liLoginWs.send(JSON.stringify({ type: 'wheel', dx: e.deltaX, dy: e.deltaY }));
+      };
+
+      screenEl.onkeydown = (e) => {
+        if (!_liLoginWs || _liLoginWs.readyState !== 1) return;
+        if (e.metaKey || e.ctrlKey) return;
+        e.preventDefault();
+        if (e.key.length === 1) {
+          _liLoginWs.send(JSON.stringify({ type: 'text', text: e.key }));
+        } else {
+          _liLoginWs.send(JSON.stringify({ type: 'key', key: e.key }));
+        }
+      };
+    }
+
+    function closeLinkedInWindow() {
+      const modal = document.getElementById('li-login-modal');
+      if (modal) modal.classList.add('hidden');
+      if (_liLoginWs) {
+        try { _liLoginWs.send(JSON.stringify({ type: 'close' })); } catch (_) {}
+        try { _liLoginWs.close(); } catch (_) {}
+        _liLoginWs = null;
+      }
     }
 
     async function resetSafetyLock() {
